@@ -3,7 +3,8 @@ cmake_minimum_required(VERSION 3.16)
 include($ENV{IDF_PATH}/tools/cmake/project.cmake)
 project(m5doom)
 
-esptool_py_flash_to_partition(flash wad "${CMAKE_CURRENT_LIST_DIR}/doom1-cut.wad")
+# The complete shareware DOOM1.WAD (sounds and music included) plus PrBoom's support lumps.
+esptool_py_flash_to_partition(flash wad "${CMAKE_CURRENT_LIST_DIR}/doom1-tab5.wad")
 
 # Deliberately reset savegames on every full `idf.py flash`, even when flashing
 # the same firmware. app-flash alone preserves saves. Never source this image

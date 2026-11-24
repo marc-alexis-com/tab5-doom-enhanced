@@ -281,6 +281,9 @@ static int tab5KeyboardMatrixToMask(uint8_t row, uint8_t col)
 	if (row == 4 && col == 1) {
 		return TAB5_BTN_STRAFE; /* Alt */
 	}
+	if (row == 3 && col == 1) {
+		return TAB5_BTN_SPEED;  /* Aa */
+	}
 	return tab5KeyboardHidKeyToMask(matrix_hid[row][col], 0);
 }
 

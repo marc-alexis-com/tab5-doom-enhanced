@@ -1,0 +1,8 @@
+#ifndef TAB5_SOUND_H
+#define TAB5_SOUND_H
+
+/* Starts the codec and the sound task. Call it once from app_main, after the display
+ * (which sets up the I2C bus and the I/O expanders) and before the engine. */
+void tab5_sound_hw_init(void);
+
+#endif

@@ -1,0 +1,9 @@
+dependencies:
+  # Pinned to what the registry offered when upstream first built (2026-07-06, ESP-IDF 5.5.1).
+  # Newer releases do not build together under 5.5.1: lvgl 9.6 and esp_video 2.6 use $CONFIG{}
+  # rules, esp_lvgl_port 2.9 needs a DSI callback that 5.5.1 does not have.
+  lvgl/lvgl: "9.5.0"
+  espressif/esp_lvgl_port: "~2.8.0"
+  espressif/m5stack_tab5: "~1.2.0"
+  espressif/usb_host_hid: "1.2.0"
+  espressif/usb: "1.4.1"

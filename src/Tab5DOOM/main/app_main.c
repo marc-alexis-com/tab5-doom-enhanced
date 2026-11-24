@@ -24,6 +24,7 @@
 
 #include "spi_lcd.h"
 #include "tab5_storage.h"
+#include "tab5_sound.h"
 
 
 extern void jsInit();
@@ -54,5 +55,6 @@ void app_main()
 	tab5_storage_init();
 	spi_lcd_init();
 	jsInit();
+	tab5_sound_hw_init();
 	xTaskCreatePinnedToCore(&doomEngineTask, "doomEngine", 22480, NULL, 5, NULL, 0);
 }
