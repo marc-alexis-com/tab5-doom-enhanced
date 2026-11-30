@@ -335,11 +335,11 @@ static int tab5KeyboardHidToMask(uint8_t modifier, uint8_t keycode)
 	case 0x51: /* Down */
 		mask |= TAB5_BTN_DOWN;
 		break;
-	case 0x1a: /* W */
+	/* E A S D, not W A S D: the Tab5 Keyboard's columns are aligned, E sits above S */
+	case 0x08: /* E */
 	case 0x52: /* Up */
 		mask |= TAB5_BTN_UP;
 		break;
-	case 0x08: /* E */
 	case 0x2c: /* Space */
 		mask |= TAB5_BTN_USE;
 		break;

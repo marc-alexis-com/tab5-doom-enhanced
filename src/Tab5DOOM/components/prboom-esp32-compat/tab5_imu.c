@@ -44,10 +44,10 @@ static const char *TAG = "tab5_imu";
 /*
  * Which sensor axis is yaw when the tablet is held in landscape, screen towards the player.
  * M5Stack's demo maps the tablet's X axis (along the 720-pixel side, vertical in landscape) to
- * the sensor's +Y. Sign not checked on the board: the log line below shows each axis.
+ * the sensor's +Y; its sign was checked on the board (30/11).
  */
 #define YAW_AXIS        1       /* 0 = x, 1 = y, 2 = z */
-#define YAW_SIGN        (+1.0f)
+#define YAW_SIGN        (-1.0f)    /* +1 turned the wrong way, seen on the board */
 
 static bmi270_handle_t *imu;
 static bool enabled = true;
