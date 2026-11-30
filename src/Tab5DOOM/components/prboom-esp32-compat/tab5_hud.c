@@ -326,7 +326,7 @@ static void draw_help(uint8_t *screen)
         "top strip  ESC MAP PAUSE WPN",
         "left half  move, turn",
         "right half run, strafe, use",
-        "right band ESC MAP WPN USE RUN FIRE",
+        "right band MENU MAP GUN OPEN RUN FIRE",
         "#TABLET",
         "tilt         aim (gyro)",
         "face down    pause, silence",
@@ -442,23 +442,41 @@ static void clear_left(uint16_t *fb, int y0, int y1)
     for (int lx = 0; lx < 160; lx++) memset(&fb[tab5_hud_index(lx, y0)], 0, (y1 - y0) * 2);
 }
 
-static const struct { const char *label; int mask; } buttons[6] = {
-    {"ESC", TAB5_BTN_ESCAPE}, {"MAP", TAB5_BTN_MAP}, {"WPN", TAB5_BTN_WEAPON},
-    {"USE", TAB5_BTN_USE},    {"RUN", TAB5_BTN_SPEED}, {"FIRE", TAB5_BTN_FIRE},
+/* A word in big, what it does in small under it (the three-letter labels said nothing). */
+static const struct { const char *label, *what; int mask; } buttons[6] = {
+    {"MENU", "pause", TAB5_BTN_ESCAPE},
+    {"MAP", "automap", TAB5_BTN_MAP},
+    {"GUN", "switch", TAB5_BTN_WEAPON},
+    {"OPEN", "doors", TAB5_BTN_USE},
+    {"RUN", "hold", TAB5_BTN_SPEED},
+    {"FIRE", "shoot", TAB5_BTN_FIRE},
 };
+static volatile int pressed_mask;       /* buttons held, from gamepadPoll() */
+static int drawn_pressed[2] = {-1, -1}; /* what each frame buffer shows */
+
+void tab5_hud_pressed(int mask)
+{
+    pressed_mask = mask;
+}
+
+static void draw_button(uint16_t *fb, int b, bool down)
+{
+    int y0 = b * 120;
+    uint16_t edge = b == 5 ? 0xF800 : 0x8000;
+    uint16_t fill = down ? (b == 5 ? 0xF800 : 0xA000) : (b == 5 ? 0x2000 : 0x0000);
+    for (int x = 1126; x < 1274; x++)
+        for (int y = y0 + 6; y < y0 + 114; y++) {
+            bool border = y < y0 + 9 || y >= y0 + 111 || x < 1129 || x >= 1271;
+            put(fb, x, y, border ? edge : fill);
+        }
+    /* 3x and 2x: on this 294 ppi panel a 1x letter is under a millimetre */
+    text_centred(fb, 1120, y0 + 24, buttons[b].label, 3, 0xFFFF);
+    text_centred(fb, 1120, y0 + 66, buttons[b].what, 2, down ? 0xFFFF : 0xA514);
+}
 
 static void draw_buttons(uint16_t *fb)
 {
-    for (int b = 0; b < 6; b++) {
-        int y0 = b * 120;
-        uint16_t edge = b == 5 ? 0xF800 : 0x8000;
-        for (int x = 1126; x < 1274; x++)
-            for (int y = y0 + 6; y < y0 + 114; y++) {
-                bool border = y < y0 + 9 || y >= y0 + 111 || x < 1129 || x >= 1271;
-                put(fb, x, y, border ? edge : (b == 5 ? 0x2000 : 0x0000));
-            }
-        text_centred(fb, 1120, y0 + 52, buttons[b].label, 2, 0xE71C);
-    }
+    for (int b = 0; b < 6; b++) draw_button(fb, b, false);
 }
 
 static void draw_text(uint16_t *fb, const hud_t *h)
@@ -494,6 +512,16 @@ void tab5_hud_blit(uint16_t *fb)
         fbs[i] = fb;
         draw_buttons(fb);
         draw_help_button(fb);
+        esp_cache_msync(fb, 720 * 160 * 2, ESP_CACHE_MSYNC_FLAG_DIR_C2M | ESP_CACHE_MSYNC_FLAG_UNALIGNED);
+    }
+    int pressed = pressed_mask;
+    if (pressed != drawn_pressed[i]) {
+        for (int b = 0; b < 6; b++) {
+            bool down = pressed & buttons[b].mask;
+            bool was = drawn_pressed[i] >= 0 && (drawn_pressed[i] & buttons[b].mask);
+            if (down != was) draw_button(fb, b, down);
+        }
+        drawn_pressed[i] = pressed;
         esp_cache_msync(fb, 720 * 160 * 2, ESP_CACHE_MSYNC_FLAG_DIR_C2M | ESP_CACHE_MSYNC_FLAG_UNALIGNED);
     }
     int seq = hud_seq;

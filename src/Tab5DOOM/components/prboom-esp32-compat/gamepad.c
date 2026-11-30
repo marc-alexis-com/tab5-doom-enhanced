@@ -719,7 +719,9 @@ void gamepadPoll(void)
 	static int oldPollJsVal=
 #if CONFIG_HW_M5STACK_TAB5
 		0;
-	int newJoyVal=tab5ReadTouchMask() | tab5ReadKeyboardMask() | tab5_usbpad_mask();
+	int touchVal=tab5ReadTouchMask();
+	int newJoyVal=touchVal | tab5ReadKeyboardMask() | tab5_usbpad_mask();
+	tab5_hud_pressed(touchVal);
 #else
 		0xffff;
 	int newJoyVal=joyVal;
