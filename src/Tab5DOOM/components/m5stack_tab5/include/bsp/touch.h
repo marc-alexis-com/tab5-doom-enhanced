@@ -46,6 +46,13 @@ typedef struct {
  */
 esp_err_t bsp_touch_new(const bsp_touch_config_t *config, esp_lcd_touch_handle_t *ret_touch);
 
+/**
+ * @brief Create the touchscreen that goes with the detected panel (GT911 or ST7121/ST7123), without LVGL
+ *
+ * Coordinates are in the panel's native portrait frame, 720 x 1280.
+ */
+esp_err_t bsp_touch_new_detected(esp_lcd_touch_handle_t *ret_touch);
+
 #ifdef __cplusplus
 }
 #endif

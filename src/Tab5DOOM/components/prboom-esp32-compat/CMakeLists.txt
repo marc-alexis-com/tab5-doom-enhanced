@@ -16,7 +16,7 @@ idf_component_register(
 
 if(CONFIG_HW_M5STACK_TAB5)
     idf_component_optional_requires(PUBLIC m5stack_tab5)
-    idf_component_optional_requires(PRIVATE esp_driver_ppa esp_timer)
+    idf_component_optional_requires(PRIVATE esp_driver_ppa esp_timer esp_mm esp_lcd)
 endif()
 
 # Silent build: everything is mixed and metered in the log, but only zeros reach the codec.

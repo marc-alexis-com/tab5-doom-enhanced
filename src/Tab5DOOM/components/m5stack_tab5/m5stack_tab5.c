@@ -1529,6 +1529,90 @@ esp_err_t bsp_touch_new(const bsp_touch_config_t* config, esp_lcd_touch_handle_t
     return esp_lcd_touch_new_i2c_gt911(tp_io_handle, &tp_cfg, ret_touch);
 }
 
+/* ST7121/ST7123 touch controller (I2C 0x55), shared by the LVGL and the direct paths. */
+static esp_err_t bsp_touch_new_st7123(esp_lcd_touch_handle_t* ret_touch)
+{
+    esp_err_t ret             = ESP_OK;
+    esp_lcd_touch_handle_t tp = NULL;
+
+    /* Initialize I2C for ST7123 touch */
+    BSP_ERROR_CHECK_RETURN_ERR(bsp_i2c_init());
+
+    // bsp_io_expander_pi4ioe_restart_touch();
+
+    /* Initialize ST7123 touch panel */
+    esp_lcd_panel_io_handle_t tp_io_handle     = NULL;
+    esp_lcd_panel_io_i2c_config_t tp_io_config = {
+        .dev_addr            = 0x55,  // ST7123 touch I2C address
+        .control_phase_bytes = 1,
+        .dc_bit_offset       = 0,
+        .lcd_cmd_bits        = 16,
+        .flags =
+            {
+                .disable_control_phase = 1,
+            },
+    };
+    tp_io_config.scl_speed_hz = CONFIG_BSP_I2C_CLK_SPEED_HZ;
+
+    ret = esp_lcd_new_panel_io_i2c_v2(bsp_i2c_get_handle(), &tp_io_config, &tp_io_handle);
+    // ret = esp_lcd_new_panel_io_i2c(bsp_i2c_get_handle(), &tp_io_config, &tp_io_handle);
+    if (ret != ESP_OK) {
+        ESP_LOGE(TAG, "Failed to create ST7123 touch I2C IO: %s", esp_err_to_name(ret));
+        return ret != ESP_OK ? ret : ESP_FAIL;
+    }
+
+    const esp_lcd_touch_config_t tp_cfg = {
+        .x_max        = BSP_LCD_H_RES,
+        .y_max        = BSP_LCD_V_RES,
+        .rst_gpio_num = -1,  // BSP_LCD_TOUCH_RST, // NC
+        .int_gpio_num = 23,  // BSP_LCD_TOUCH_INT,
+        .levels =
+            {
+                .reset     = 0,
+                .interrupt = 0,
+            },
+        .flags =
+            {
+                .swap_xy  = 0,
+                .mirror_x = 0,
+                .mirror_y = 0,
+            },
+    };
+
+    ret = esp_lcd_touch_new_i2c_st7123(tp_io_handle, &tp_cfg, &tp);
+    if (ret != ESP_OK || tp == NULL) {
+        ESP_LOGE(TAG, "Failed to create ST712x touch panel: %s", esp_err_to_name(ret));
+        esp_lcd_panel_io_del(tp_io_handle);
+        return ret != ESP_OK ? ret : ESP_FAIL;
+    }
+
+    *ret_touch = tp;
+    return ESP_OK;
+}
+
+esp_err_t bsp_display_new_detected(bsp_lcd_handles_t* ret_handles)
+{
+    bsp_display_type_t type = bsp_detect_display_type();
+
+    if (type == BSP_DISPLAY_TYPE_ST7123 || type == BSP_DISPLAY_TYPE_ST7121) {
+        return bsp_display_new_with_handles_to_st7123(NULL, ret_handles);
+    }
+    ESP_RETURN_ON_ERROR(bsp_display_new_with_handles(NULL, ret_handles), TAG, "ILI9881C init failed");
+    return esp_lcd_panel_disp_on_off(ret_handles->panel, true);
+}
+
+esp_err_t bsp_touch_new_detected(esp_lcd_touch_handle_t* ret_touch)
+{
+    bsp_display_type_t type = bsp_detect_display_type();
+
+    if (type == BSP_DISPLAY_TYPE_ST7123 || type == BSP_DISPLAY_TYPE_ST7121) {
+        return bsp_touch_new_st7123(ret_touch);
+    }
+    ESP_RETURN_ON_ERROR(bsp_touch_new(NULL, ret_touch), TAG, "GT911 init failed");
+    esp_lcd_touch_exit_sleep(*ret_touch);
+    return ESP_OK;
+}
+
 #if (BSP_CONFIG_NO_GRAPHIC_LIB == 0)
 static lv_display_t* bsp_display_lcd_init(const bsp_display_cfg_t* cfg)
 {
@@ -1648,57 +1732,9 @@ static lv_indev_t* bsp_display_indev_init(lv_display_t* disp)
 
 static lv_indev_t* bsp_display_indev_init_to_st7123(lv_display_t* disp)
 {
-    esp_err_t ret             = ESP_OK;
     esp_lcd_touch_handle_t tp = NULL;
 
-    /* Initialize I2C for ST7123 touch */
-    BSP_ERROR_CHECK_RETURN_NULL(bsp_i2c_init());
-
-    // bsp_io_expander_pi4ioe_restart_touch();
-
-    /* Initialize ST7123 touch panel */
-    esp_lcd_panel_io_handle_t tp_io_handle     = NULL;
-    esp_lcd_panel_io_i2c_config_t tp_io_config = {
-        .dev_addr            = 0x55,  // ST7123 touch I2C address
-        .control_phase_bytes = 1,
-        .dc_bit_offset       = 0,
-        .lcd_cmd_bits        = 16,
-        .flags =
-            {
-                .disable_control_phase = 1,
-            },
-    };
-    tp_io_config.scl_speed_hz = CONFIG_BSP_I2C_CLK_SPEED_HZ;
-
-    ret = esp_lcd_new_panel_io_i2c_v2(bsp_i2c_get_handle(), &tp_io_config, &tp_io_handle);
-    // ret = esp_lcd_new_panel_io_i2c(bsp_i2c_get_handle(), &tp_io_config, &tp_io_handle);
-    if (ret != ESP_OK) {
-        ESP_LOGE(TAG, "Failed to create ST7123 touch I2C IO: %s", esp_err_to_name(ret));
-        return NULL;
-    }
-
-    const esp_lcd_touch_config_t tp_cfg = {
-        .x_max        = BSP_LCD_H_RES,
-        .y_max        = BSP_LCD_V_RES,
-        .rst_gpio_num = -1,  // BSP_LCD_TOUCH_RST, // NC
-        .int_gpio_num = 23,  // BSP_LCD_TOUCH_INT,
-        .levels =
-            {
-                .reset     = 0,
-                .interrupt = 0,
-            },
-        .flags =
-            {
-                .swap_xy  = 0,
-                .mirror_x = 0,
-                .mirror_y = 0,
-            },
-    };
-
-    ret = esp_lcd_touch_new_i2c_st7123(tp_io_handle, &tp_cfg, &tp);
-    if (ret != ESP_OK || tp == NULL) {
-        ESP_LOGE(TAG, "Failed to create ST712x touch panel: %s", esp_err_to_name(ret));
-        esp_lcd_panel_io_del(tp_io_handle);
+    if (bsp_touch_new_st7123(&tp) != ESP_OK) {
         return NULL;
     }
 
@@ -1717,7 +1753,6 @@ static lv_indev_t* bsp_display_indev_init_to_st7123(lv_display_t* disp)
     lv_indev_t* indev = lvgl_port_add_touch(&touch_cfg);
     if (indev == NULL) {
         ESP_LOGE(TAG, "Failed to add ST712x touch to LVGL");
-        esp_lcd_panel_io_del(tp_io_handle);
         return NULL;
     }
 

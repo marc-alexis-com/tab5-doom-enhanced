@@ -16,6 +16,20 @@
 
 #if CONFIG_HW_M5STACK_TAB5
 
+/*
+ * Tab5 display: Doom's 320x240 8-bit frame goes straight into the panel's own frame buffers.
+ *
+ *   1. palette: the CPU turns the 8-bit frame into a 320x240 RGB565 frame;
+ *   2. PPA: scales it 3x and rotates it 90 degrees into the hidden DPI frame buffer
+ *      (720x1280 portrait, image at rows 160..1119);
+ *   3. flip: esp_lcd_panel_draw_bitmap() on that frame buffer only switches the buffer the
+ *      DPI scans out, from the next refresh on (no copy).
+ *
+ * Before drawing into a buffer again, we wait for the end of the first refresh after the
+ * last flip: from then on the panel reads the other buffer, so there is no tearing.
+ * LVGL is not started at all.
+ */
+
 #include <stdio.h>
 #include <inttypes.h>
 #include <stdlib.h>
@@ -24,141 +38,101 @@
 #include "freertos/semphr.h"
 #include "freertos/task.h"
 #include "driver/ppa.h"
+#include "esp_attr.h"
+#include "esp_cache.h"
 #include "esp_err.h"
 #include "esp_heap_caps.h"
+#include "esp_lcd_mipi_dsi.h"
+#include "esp_lcd_panel_ops.h"
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "bsp/m5stack_tab5.h"
-#include "lvgl.h"
+#include "bsp/display.h"
+#include "bsp/touch.h"
+#include "spi_lcd.h"
 #include "tab5_helpers.h"
 
 #define DOOM_W TAB5_DOOM_WIDTH
 #define DOOM_H TAB5_DOOM_HEIGHT
 #define TAB5_SCALE TAB5_DOOM_SCALE
-#define TAB5_FB_W (DOOM_W * TAB5_SCALE)
-#define TAB5_FB_H (DOOM_H * TAB5_SCALE)
-#define TAB5_OUT_W TAB5_FB_H
-#define TAB5_OUT_H TAB5_FB_W
-#define TAB5_FRAME_INTERVAL_MS 50
-#define TAB5_NATIVE_FB_SIZE (DOOM_W * DOOM_H * sizeof(uint16_t))
-#define TAB5_SCALED_FB_SIZE (TAB5_OUT_W * TAB5_OUT_H * sizeof(uint16_t))
-#define TAB5_FB_ALIGNMENT \
-    ((CONFIG_CACHE_L1_CACHE_LINE_SIZE > CONFIG_CACHE_L2_CACHE_LINE_SIZE) ? \
-     CONFIG_CACHE_L1_CACHE_LINE_SIZE : CONFIG_CACHE_L2_CACHE_LINE_SIZE)
+#define PANEL_W 720                               /* native portrait panel */
+#define PANEL_H 1280
+#define IMAGE_W (DOOM_H * TAB5_SCALE)             /* 720: Doom's height, after rotation */
+#define IMAGE_H (DOOM_W * TAB5_SCALE)             /* 960 */
+#define IMAGE_Y ((PANEL_H - IMAGE_H) / 2)         /* 160 */
+#define FB_SIZE (PANEL_W * PANEL_H * sizeof(uint16_t))
+#define NATIVE_SIZE (DOOM_W * DOOM_H * sizeof(uint16_t))
+#define FLIP_TIMEOUT_MS 100                       /* a refresh takes ~18 ms */
+
+#if CONFIG_BSP_LCD_DPI_BUFFER_NUMS != 2
+#error "the Tab5 display path flips between exactly two DPI frame buffers"
+#endif
 
 static const char *TAG = "tab5_lcd";
-static SemaphoreHandle_t frameMutex;
-static lv_display_t *doom_disp;
-static lv_obj_t *doom_img;
-static uint16_t *scaled_fb[3];
-static uint32_t *native_fb;
-static ppa_client_handle_t scale_ppa;
-static bool ppa_scale_enabled;
-static int scaled_fb_idx;
-static TickType_t next_frame_tick;
-static bool frame_deadline_valid;
-static TickType_t last_stats_tick;
-static bool stats_window_valid;
-static uint32_t sent_frames;
-static uint32_t skipped_frames;
-static uint32_t processed_frames;
-static uint32_t cpu_scaled_frames;
-static uint32_t ppa_failures;
-static uint64_t scale_time_total_us;
-static uint64_t refresh_time_total_us;
-static uint32_t scale_time_max_us;
-static uint32_t refresh_time_max_us;
+
+static esp_lcd_panel_handle_t panel;
+static esp_lcd_touch_handle_t touch;
+static uint16_t *fb[2];
+static int back;                    /* index of the hidden frame buffer */
+static uint16_t *native_fb;         /* palette output, PPA input */
+static ppa_client_handle_t ppa;
+static bool use_ppa;
+static SemaphoreHandle_t refresh_sem;
+static bool flip_pending;           /* a flip happened and its refresh has not ended yet */
+
+/* Counters over 5 s windows */
+static int64_t window_start_us;
+static int64_t last_send_us;
+static uint32_t frames, cpu_frames, ppa_failures, flip_timeouts;
+static uint64_t pal_us, scale_us, wait_us, gap_us;
+static uint32_t scale_max_us, wait_max_us, gap_max_us;
 
 extern uint16_t lcdpal[256];
 
-#if LVGL_VERSION_MAJOR >= 9
-static lv_image_dsc_t doom_img_dsc[3];
-#else
-static lv_img_dsc_t doom_img_dsc[3];
-#endif
-
-static void tab5_lcd_init_img_dsc(int idx, const uint8_t *data)
+static IRAM_ATTR bool on_refresh_done(esp_lcd_panel_handle_t p, esp_lcd_dpi_panel_event_data_t *edata,
+                                      void *ctx)
 {
-#if LVGL_VERSION_MAJOR >= 9
-    doom_img_dsc[idx].header.magic = LV_IMAGE_HEADER_MAGIC;
-    doom_img_dsc[idx].header.cf = LV_COLOR_FORMAT_RGB565;
-    doom_img_dsc[idx].header.w = TAB5_OUT_W;
-    doom_img_dsc[idx].header.h = TAB5_OUT_H;
-    doom_img_dsc[idx].header.stride = TAB5_OUT_W * 2;
-    doom_img_dsc[idx].data_size = TAB5_SCALED_FB_SIZE;
-    doom_img_dsc[idx].data = data;
-#else
-    doom_img_dsc[idx].header.always_zero = 0;
-    doom_img_dsc[idx].header.cf = LV_IMG_CF_TRUE_COLOR;
-    doom_img_dsc[idx].header.w = TAB5_OUT_W;
-    doom_img_dsc[idx].header.h = TAB5_OUT_H;
-    doom_img_dsc[idx].data_size = TAB5_SCALED_FB_SIZE;
-    doom_img_dsc[idx].data = data;
-#endif
+    BaseType_t woken = pdFALSE;
+    (void)p;
+    (void)edata;
+    (void)ctx;
+    xSemaphoreGiveFromISR(refresh_sem, &woken);
+    return woken == pdTRUE;
 }
 
-static void tab5_lcd_log_stats(TickType_t now)
+esp_lcd_touch_handle_t spi_lcd_touch(void)
 {
-    if (!stats_window_valid) {
-        last_stats_tick = now;
-        stats_window_valid = true;
+    return touch;
+}
+
+static void log_stats(int64_t now)
+{
+    int64_t window = now - window_start_us;
+
+    if (window < 5000000) {
         return;
     }
-
-    if ((uint32_t)(now - last_stats_tick) < pdMS_TO_TICKS(5000)) {
-        return;
-    }
-
-    uint32_t window_ms = (uint32_t)(now - last_stats_tick) * portTICK_PERIOD_MS;
-    uint32_t fps_x100 = (uint32_t)((uint64_t)sent_frames * 100000 / window_ms);
+    uint32_t n = frames ? frames : 1;
+    uint32_t fps_x100 = (uint32_t)((uint64_t)frames * 100000000ULL / (uint64_t)window);
     ESP_LOGI(TAG,
-             "frames sent=%" PRIu32 " skipped=%" PRIu32
-             " window=%" PRIu32 "ms fps=%" PRIu32 ".%02" PRIu32
-             " cpu_scale=%" PRIu32 " ppa_fail=%" PRIu32
-             " scale=%" PRIu64 "/%" PRIu32 "us refresh=%" PRIu64 "/%" PRIu32
-             "us free_int=%u free_psram=%u",
-             sent_frames,
-             skipped_frames,
-             window_ms,
-             fps_x100 / 100,
-             fps_x100 % 100,
-             cpu_scaled_frames,
-             ppa_failures,
-             processed_frames ? scale_time_total_us / processed_frames : 0,
-             scale_time_max_us,
-             sent_frames ? refresh_time_total_us / sent_frames : 0,
-             refresh_time_max_us,
-             (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
-             (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
-    sent_frames = 0;
-    skipped_frames = 0;
-    processed_frames = 0;
-    cpu_scaled_frames = 0;
-    ppa_failures = 0;
-    scale_time_total_us = 0;
-    refresh_time_total_us = 0;
-    scale_time_max_us = 0;
-    refresh_time_max_us = 0;
-    last_stats_tick = now;
+             "frames=%" PRIu32 " fps=%" PRIu32 ".%02" PRIu32 " frame=%" PRIu32 "/%" PRIu32
+             "us palette=%" PRIu32 "us %s=%" PRIu32 "/%" PRIu32 "us vsync_wait=%" PRIu32 "/%" PRIu32
+             "us cpu_frames=%" PRIu32 " ppa_fail=%" PRIu32 " flip_timeout=%" PRIu32 " free_int=%u",
+             frames, fps_x100 / 100, fps_x100 % 100,
+             (uint32_t)(gap_us / n), gap_max_us,
+             (uint32_t)(pal_us / n),
+             use_ppa ? "ppa" : "cpu_scale", (uint32_t)(scale_us / n), scale_max_us,
+             (uint32_t)(wait_us / n), wait_max_us,
+             cpu_frames, ppa_failures, flip_timeouts,
+             (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
+    frames = cpu_frames = ppa_failures = flip_timeouts = 0;
+    pal_us = scale_us = wait_us = gap_us = 0;
+    scale_max_us = wait_max_us = gap_max_us = 0;
+    window_start_us = now;
 }
 
-static void tab5_lcd_scale_cpu(const uint8_t *scr, uint16_t *dst_fb)
+static bool scale_ppa(uint16_t *dst)
 {
-    tab5_scale_rgb565(scr, lcdpal, dst_fb);
-}
-
-static bool tab5_lcd_scale_ppa(const uint8_t *scr, uint16_t *dst_fb)
-{
-    if (!ppa_scale_enabled) {
-        return false;
-    }
-
-    for (size_t pixel = 0, word = 0; pixel < DOOM_W * DOOM_H; pixel += 2, word++) {
-        uint32_t color0 = lcdpal[scr[pixel]];
-        uint32_t color1 = lcdpal[scr[pixel + 1]];
-        native_fb[word] = color0 | (color1 << 16);
-    }
-
     const ppa_srm_oper_config_t config = {
         .in = {
             .buffer = native_fb,
@@ -169,10 +143,12 @@ static bool tab5_lcd_scale_ppa(const uint8_t *scr, uint16_t *dst_fb)
             .srm_cm = PPA_SRM_COLOR_MODE_RGB565,
         },
         .out = {
-            .buffer = dst_fb,
-            .buffer_size = TAB5_SCALED_FB_SIZE,
-            .pic_w = TAB5_OUT_W,
-            .pic_h = TAB5_OUT_H,
+            .buffer = dst,
+            .buffer_size = FB_SIZE,
+            .pic_w = PANEL_W,
+            .pic_h = PANEL_H,
+            .block_offset_x = 0,
+            .block_offset_y = IMAGE_Y,
             .srm_cm = PPA_SRM_COLOR_MODE_RGB565,
         },
         .rotation_angle = PPA_SRM_ROTATION_ANGLE_90,
@@ -181,238 +157,147 @@ static bool tab5_lcd_scale_ppa(const uint8_t *scr, uint16_t *dst_fb)
         .alpha_update_mode = PPA_ALPHA_NO_CHANGE,
         .mode = PPA_TRANS_MODE_BLOCKING,
     };
-    esp_err_t err = ppa_do_scale_rotate_mirror(scale_ppa, &config);
+    esp_err_t err = ppa_do_scale_rotate_mirror(ppa, &config);
 
     if (err != ESP_OK) {
-        ppa_scale_enabled = false;
         ppa_failures++;
-        ESP_LOGW(TAG, "PPA scale failed (%s); using CPU fallback", esp_err_to_name(err));
-        esp_err_t unregister_err = ppa_unregister_client(scale_ppa);
-        if (unregister_err != ESP_OK) {
-            ESP_LOGW(TAG, "PPA client cleanup failed (%s)",
-                     esp_err_to_name(unregister_err));
-        }
-        scale_ppa = NULL;
-        heap_caps_free(native_fb);
-        native_fb = NULL;
+        use_ppa = false;
+        ESP_LOGW(TAG, "PPA failed (%s): CPU scaling from now on", esp_err_to_name(err));
         return false;
     }
     return true;
 }
 
-static void tab5_lcd_schedule_next_frame(TickType_t now)
-{
-    const TickType_t interval = pdMS_TO_TICKS(TAB5_FRAME_INTERVAL_MS);
-
-    if (!frame_deadline_valid) {
-        next_frame_tick = now + interval;
-        frame_deadline_valid = true;
-        return;
-    }
-
-    /*
-     * Advance from the previous deadline instead of from "now". Doom presents
-     * on a 35 Hz cadence, so resetting from now would quantize a 20 FPS target
-     * down to 17.5 FPS (one frame every two game tics).
-     */
-    next_frame_tick = tab5_next_frame_tick(next_frame_tick, now, interval);
-}
-
+/* Kept for the engine's I_StartDisplay: every frame is drawn, Doom's 35 Hz tics pace it. */
 bool spi_lcd_frame_due(void)
 {
-    TickType_t now = xTaskGetTickCount();
-
-    if (frame_deadline_valid && (int32_t)(now - next_frame_tick) < 0) {
-        skipped_frames++;
-        tab5_lcd_log_stats(now);
-        return false;
-    }
     return true;
 }
 
-void spi_lcd_wait_finish()
+/* spi_lcd_send() is synchronous: nothing to wait for. */
+void spi_lcd_wait_finish(void)
 {
-    if (frameMutex) {
-        xSemaphoreTake(frameMutex, portMAX_DELAY);
-        xSemaphoreGive(frameMutex);
-    }
 }
 
 void spi_lcd_send(const uint8_t *scr)
 {
-    TickType_t now = xTaskGetTickCount();
-
-    if (!scaled_fb[0] || !scaled_fb[1] || !scaled_fb[2] || !doom_img) {
+    if (!panel) {
         return;
     }
-    if (frame_deadline_valid && (int32_t)(now - next_frame_tick) < 0) {
-        skipped_frames++;
-        tab5_lcd_log_stats(now);
-        return;
-    }
-    tab5_lcd_schedule_next_frame(now);
 
-    xSemaphoreTake(frameMutex, portMAX_DELAY);
-    int next_fb_idx = (scaled_fb_idx + 1) % 3;
-    uint16_t *dst_fb = scaled_fb[next_fb_idx];
-    int64_t scale_start_us = esp_timer_get_time();
-
-    if (!tab5_lcd_scale_ppa(scr, dst_fb)) {
-        tab5_lcd_scale_cpu(scr, dst_fb);
-        cpu_scaled_frames++;
+    int64_t t0 = esp_timer_get_time();
+    if (last_send_us) {
+        uint32_t gap = (uint32_t)(t0 - last_send_us);
+        gap_us += gap;
+        if (gap > gap_max_us) gap_max_us = gap;
     }
-    uint32_t scale_time_us = (uint32_t)(esp_timer_get_time() - scale_start_us);
-    processed_frames++;
-    scale_time_total_us += scale_time_us;
-    if (scale_time_us > scale_time_max_us) {
-        scale_time_max_us = scale_time_us;
-    }
+    last_send_us = t0;
 
-    int displayed = 0;
-    if (bsp_display_lock(0)) {
-        int64_t refresh_start_us = esp_timer_get_time();
-        scaled_fb_idx = next_fb_idx;
-#if LVGL_VERSION_MAJOR >= 9
-        lv_image_set_src(doom_img, &doom_img_dsc[scaled_fb_idx]);
-        lv_obj_invalidate(doom_img);
-#else
-        lv_img_set_src(doom_img, &doom_img_dsc[scaled_fb_idx]);
-        lv_obj_invalidate(doom_img);
-#endif
-        lv_refr_now(doom_disp);
-        uint32_t refresh_time_us = (uint32_t)(esp_timer_get_time() - refresh_start_us);
-        refresh_time_total_us += refresh_time_us;
-        if (refresh_time_us > refresh_time_max_us) {
-            refresh_time_max_us = refresh_time_us;
+    /* 1. palette, two pixels per 32-bit store */
+    uint32_t *out = (uint32_t *)native_fb;
+    for (size_t i = 0; i < DOOM_W * DOOM_H; i += 2) {
+        *out++ = lcdpal[scr[i]] | ((uint32_t)lcdpal[scr[i + 1]] << 16);
+    }
+    int64_t t1 = esp_timer_get_time();
+
+    /* The hidden buffer may still be on screen until the refresh after the last flip ends. */
+    if (flip_pending) {
+        if (xSemaphoreTake(refresh_sem, pdMS_TO_TICKS(FLIP_TIMEOUT_MS)) != pdTRUE) {
+            flip_timeouts++;
         }
-        bsp_display_unlock();
-        displayed = 1;
+        flip_pending = false;
     }
+    int64_t t2 = esp_timer_get_time();
 
-    xSemaphoreGive(frameMutex);
-    if (displayed) {
-        sent_frames++;
-    } else {
-        skipped_frames++;
+    /* 2. scale and rotate into the hidden buffer */
+    uint16_t *dst = fb[back];
+    if (!use_ppa || !scale_ppa(dst)) {
+        /* Same picture by the CPU: 720x960, rows of 720 = the panel's stride. */
+        tab5_scale_rgb565(scr, lcdpal, dst + IMAGE_Y * PANEL_W);
+        cpu_frames++;
     }
-    tab5_lcd_log_stats(xTaskGetTickCount());
+    int64_t t3 = esp_timer_get_time();
+
+    /* 3. flip: the driver writes the cache back and scans this buffer from the next refresh */
+    esp_lcd_panel_draw_bitmap(panel, 0, IMAGE_Y, PANEL_W, IMAGE_Y + IMAGE_H, dst + IMAGE_Y * PANEL_W);
+    xSemaphoreTake(refresh_sem, 0);     /* forget refreshes that ended before the flip */
+    flip_pending = true;
+    back ^= 1;
+
+    frames++;
+    pal_us += (uint32_t)(t1 - t0);
+    uint32_t wait = (uint32_t)(t2 - t1);
+    wait_us += wait;
+    if (wait > wait_max_us) wait_max_us = wait;
+    uint32_t scale = (uint32_t)(t3 - t2);
+    scale_us += scale;
+    if (scale > scale_max_us) scale_max_us = scale;
+    log_stats(esp_timer_get_time());
 }
 
-void spi_lcd_init()
+void spi_lcd_init(void)
 {
-    lv_display_t *disp;
+    bsp_lcd_handles_t handles;
+    void *fb0 = NULL;
+    void *fb1 = NULL;
 
     printf("tab5_lcd_init()\n");
-    frameMutex = xSemaphoreCreateMutex();
-    assert(frameMutex);
+    refresh_sem = xSemaphoreCreateBinary();
+    assert(refresh_sem);
 
     ESP_ERROR_CHECK(bsp_i2c_init());
     bsp_io_expander_pi4ioe_init(bsp_i2c_get_handle());
     bsp_reset_tp();
     vTaskDelay(pdMS_TO_TICKS(50));
 
-    bsp_display_cfg_t cfg = {
-        .lvgl_port_cfg = ESP_LVGL_PORT_INIT_CONFIG(),
-#if CONFIG_BSP_DISPLAY_LVGL_AVOID_TEAR
-        /* The LVGL port obtains both full-size buffers from the DPI driver.
-         * It draws into the back buffer and waits for scanout handoff instead
-         * of copying 20-line chunks into the currently visible frame. */
-        .buffer_size = BSP_LCD_H_RES * BSP_LCD_V_RES,
-        .double_buffer = true,
-#else
-        .buffer_size = BSP_LCD_H_RES * 20,
-        .double_buffer = false,
-#endif
-        .flags = {
-#if CONFIG_BSP_LCD_COLOR_FORMAT_RGB888
-            .buff_dma = false,
-#else
-            .buff_dma = true,
-#endif
-            .buff_spiram = false,
-            .sw_rotate = false,
-        },
-    };
+    ESP_ERROR_CHECK(bsp_display_new_detected(&handles));
+    panel = handles.panel;
+    ESP_ERROR_CHECK(esp_lcd_dpi_panel_get_frame_buffer(panel, 2, &fb0, &fb1));
+    fb[0] = fb0;
+    fb[1] = fb1;
+    /* Black borders, once: frames only ever touch rows IMAGE_Y..IMAGE_Y+IMAGE_H. */
+    for (int i = 0; i < 2; i++) {
+        memset(fb[i], 0, FB_SIZE);
+        esp_cache_msync(fb[i], FB_SIZE, ESP_CACHE_MSYNC_FLAG_DIR_C2M | ESP_CACHE_MSYNC_FLAG_UNALIGNED);
+    }
+    back = 1;   /* the driver starts by scanning out buffer 0 */
 
-    disp = bsp_display_start_with_config(&cfg);
-    assert(disp);
-    doom_disp = disp;
+    const esp_lcd_dpi_panel_event_callbacks_t cbs = {
+        .on_refresh_done = on_refresh_done,
+    };
+    ESP_ERROR_CHECK(esp_lcd_dpi_panel_register_event_callbacks(panel, &cbs, NULL));
+
+    if (bsp_touch_new_detected(&touch) != ESP_OK) {
+        touch = NULL;
+        ESP_LOGW(TAG, "no touchscreen: touch controls disabled");
+    }
+
     bsp_display_brightness_set(100);
     bsp_display_backlight_on();
 
-    for (int i = 0; i < 3; i++) {
-        scaled_fb[i] = heap_caps_aligned_calloc(TAB5_FB_ALIGNMENT,
-                                               1,
-                                               TAB5_SCALED_FB_SIZE,
-                                               MALLOC_CAP_SPIRAM | MALLOC_CAP_DMA);
-        assert(scaled_fb[i]);
-        tab5_lcd_init_img_dsc(i, (const uint8_t *)scaled_fb[i]);
-    }
-    scaled_fb_idx = 0;
+    size_t align = CONFIG_CACHE_L2_CACHE_LINE_SIZE > CONFIG_CACHE_L1_CACHE_LINE_SIZE
+                       ? CONFIG_CACHE_L2_CACHE_LINE_SIZE : CONFIG_CACHE_L1_CACHE_LINE_SIZE;
+    native_fb = heap_caps_aligned_calloc(align, 1, NATIVE_SIZE, MALLOC_CAP_SPIRAM | MALLOC_CAP_DMA);
+    assert(native_fb);
 
 #if CONFIG_HW_TAB5_PPA_ENA
-    native_fb = heap_caps_aligned_calloc(TAB5_FB_ALIGNMENT,
-                                         1,
-                                         TAB5_NATIVE_FB_SIZE,
-                                         MALLOC_CAP_SPIRAM | MALLOC_CAP_DMA);
-    if (native_fb) {
-        const ppa_client_config_t ppa_config = {
-            .oper_type = PPA_OPERATION_SRM,
-            .max_pending_trans_num = 1,
-            /* LCD scanout shares PSRAM with PPA. Shorter bursts leave time
-             * for scanout instead of maximizing PPA's peak bandwidth. */
-            .data_burst_length = PPA_DATA_BURST_LENGTH_32,
-        };
-        esp_err_t err = ppa_register_client(&ppa_config, &scale_ppa);
-        if (err == ESP_OK) {
-            ppa_scale_enabled = true;
-        } else {
-            ESP_LOGW(TAG, "PPA client registration failed (%s); using CPU scaler",
-                     esp_err_to_name(err));
-            heap_caps_free(native_fb);
-            native_fb = NULL;
-        }
-    } else {
-        ESP_LOGW(TAG, "PPA input buffer allocation failed; using CPU scaler");
+    const ppa_client_config_t ppa_config = {
+        .oper_type = PPA_OPERATION_SRM,
+        .max_pending_trans_num = 1,
+        /* The panel scans out of the same PSRAM: shorter bursts leave it room. */
+        .data_burst_length = PPA_DATA_BURST_LENGTH_32,
+    };
+    esp_err_t err = ppa_register_client(&ppa_config, &ppa);
+    use_ppa = (err == ESP_OK);
+    if (!use_ppa) {
+        ESP_LOGW(TAG, "PPA client registration failed (%s): CPU scaling", esp_err_to_name(err));
     }
-#else
-    ESP_LOGI(TAG, "PPA disabled by configuration; using CPU scaler");
 #endif
 
-    if (bsp_display_lock(0)) {
-        lv_obj_t *screen = lv_screen_active();
-        lv_obj_set_style_bg_color(screen, lv_color_black(), LV_PART_MAIN);
-        lv_obj_set_style_bg_opa(screen, LV_OPA_COVER, LV_PART_MAIN);
-#if LVGL_VERSION_MAJOR >= 9
-        doom_img = lv_image_create(screen);
-        lv_image_set_src(doom_img, &doom_img_dsc[scaled_fb_idx]);
-#else
-        doom_img = lv_img_create(screen);
-        lv_img_set_src(doom_img, &doom_img_dsc[scaled_fb_idx]);
-#endif
-        lv_obj_align(doom_img, LV_ALIGN_CENTER, 0, 0);
-        bsp_display_unlock();
-    }
-
-    ESP_LOGI(TAG,
-             "Tab5 display ready: Doom %dx%d -> %dx%d (3x + 90deg), draw_buf=%u px, max_fps=%u, scaler=%s",
-             DOOM_W,
-             DOOM_H,
-             TAB5_OUT_W,
-             TAB5_OUT_H,
-             (unsigned)cfg.buffer_size,
-             (unsigned)(1000 / TAB5_FRAME_INTERVAL_MS),
-             ppa_scale_enabled ? "PPA" : "CPU");
-    ESP_LOGI(TAG, "Display bandwidth config: PSRAM=%uMHz L2=%uKB PPA_burst=%uB",
-             (unsigned)CONFIG_SPIRAM_SPEED,
-             (unsigned)(CONFIG_CACHE_L2_CACHE_SIZE / 1024),
-             ppa_scale_enabled ? 32u : 0u);
-#if CONFIG_BSP_DISPLAY_LVGL_AVOID_TEAR
-    ESP_LOGI(TAG, "Presentation: LCD buffers=%u, frame-boundary handoff enabled",
-             (unsigned)CONFIG_BSP_LCD_DPI_BUFFER_NUMS);
-#else
-    ESP_LOGI(TAG, "Presentation: partial updates to LCD scan buffer");
-#endif
+    window_start_us = esp_timer_get_time();
+    ESP_LOGI(TAG, "Tab5 display ready: Doom %dx%d -> %dx%d at row %d, two DPI buffers flipped at "
+             "refresh end, scaler=%s, no LVGL",
+             DOOM_W, DOOM_H, IMAGE_W, IMAGE_H, IMAGE_Y, use_ppa ? "PPA" : "CPU");
 }
 
 #else

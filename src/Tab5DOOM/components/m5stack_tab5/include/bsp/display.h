@@ -129,6 +129,15 @@ esp_err_t bsp_display_new(const bsp_display_config_t *config, esp_lcd_panel_hand
 esp_err_t bsp_display_new_with_handles(const bsp_display_config_t *config, bsp_lcd_handles_t *ret_handles);
 
 /**
+ * @brief Create the panel the board actually has (ILI9881C, ST7121 or ST7123), without LVGL
+ *
+ * The panel is reset, initialised and switched on; the backlight is left to the caller.
+ * Its DPI frame buffers (CONFIG_BSP_LCD_DPI_BUFFER_NUMS) are reachable with
+ * esp_lcd_dpi_panel_get_frame_buffer().
+ */
+esp_err_t bsp_display_new_detected(bsp_lcd_handles_t *ret_handles);
+
+/**
  * @brief Initialize display's brightness
  *
  * Brightness is controlled with PWM signal to a pin controlling backlight.

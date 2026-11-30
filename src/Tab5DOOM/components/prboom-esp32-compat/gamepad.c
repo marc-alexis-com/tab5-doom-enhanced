@@ -34,7 +34,7 @@
 #include "esp_rom_sys.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
-#include "lvgl.h"
+#include "spi_lcd.h"
 #include "tab5_helpers.h"
 #include "tab5_storage.h"
 #else
@@ -545,35 +545,28 @@ static int tab5ReadKeyboardMask(void)
 
 static int tab5ReadTouchMask(void)
 {
-	lv_indev_t *indev = bsp_display_get_input_dev();
-	lv_point_t point;
+	esp_lcd_touch_handle_t tp = spi_lcd_touch();
+	struct { int x; int y; } point;
+	uint16_t touch_x[1];
+	uint16_t touch_y[1];
+	uint16_t strength[1];
+	uint8_t count = 0;
 	int w;
 	int h;
 	int mask = 0;
 
-	if (!indev) {
+	if (!tp) {
 		return 0;
 	}
-	if (!bsp_display_lock(0)) {
+	esp_lcd_touch_read_data(tp);
+	if (!esp_lcd_touch_get_coordinates(tp, touch_x, touch_y, strength, &count, 1) || count == 0) {
 		return 0;
 	}
-
-#if LVGL_VERSION_MAJOR >= 9
-	if (lv_indev_get_state(indev) != LV_INDEV_STATE_PRESSED) {
-		bsp_display_unlock();
-		return 0;
-	}
-#else
-	if (lv_indev_get_state(indev) != LV_INDEV_STATE_PR) {
-		bsp_display_unlock();
-		return 0;
-	}
-#endif
-	lv_indev_get_point(indev, &point);
-	bsp_display_unlock();
+	point.x = touch_x[0];
+	point.y = touch_y[0];
 
 	/*
-	 * The image is rotated 90 degrees directly by PPA while LVGL stays in
+	 * The image is rotated 90 degrees by the PPA while touch stays in
 	 * panel-native portrait coordinates. Convert touch back to the equivalent
 	 * 1280x720 landscape coordinates used by the control layout.
 	 */
