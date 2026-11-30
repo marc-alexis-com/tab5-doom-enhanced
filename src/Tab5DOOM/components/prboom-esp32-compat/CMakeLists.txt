@@ -19,6 +19,12 @@ if(CONFIG_HW_M5STACK_TAB5)
     idf_component_optional_requires(PRIVATE esp_driver_ppa esp_timer)
 endif()
 
+# Silent build: everything is mixed and metered in the log, but only zeros reach the codec.
+option(TAB5_SOUND_MUTE "Mix sound and music but send silence to the speaker" OFF)
+if(TAB5_SOUND_MUTE)
+    target_compile_definitions(${COMPONENT_LIB} PRIVATE TAB5_SOUND_MUTE=1)
+endif()
+
 # Explicit developer-only hardware regression. Never included in normal builds.
 option(TAB5_SAVE_SELFTEST "Run destructive slot-8 save/reboot/load regression" OFF)
 if(TAB5_SAVE_SELFTEST)

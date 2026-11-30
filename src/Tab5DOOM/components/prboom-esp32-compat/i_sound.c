@@ -153,6 +153,45 @@ static void mix_pass(void)
     }
 }
 
+/* Peak of the mixed signal over METER_PASSES passes (5 s), logged when it is not silence:
+ * proof in the serial log that sound is produced, even in a muted build. */
+#define METER_PASSES    250
+
+static void meter_pass(void)
+{
+    static int peak;
+    static int passes;
+    static int busy_passes;   /* passes with at least one sound effect playing */
+
+    bool busy = false;
+    for (int ch = 0; ch < MAX_CHANNELS; ch++) {
+        if (channels[ch].data) {
+            busy = true;
+            break;
+        }
+    }
+    busy_passes += busy;
+    for (int i = 0; i < MIX_FRAMES * OUT_REPEAT * 2; i += OUT_REPEAT * 2) {
+        int v = abs(out_buf[i]);
+        if (v > peak) peak = v;
+    }
+    if (++passes == METER_PASSES) {
+        if (peak > 0) {
+            ESP_LOGI(TAG, "level: peak %d/32767, music %s, effects in %d/%d passes%s", peak,
+                     music_playing ? "on" : "off", busy_passes, passes,
+#ifdef TAB5_SOUND_MUTE
+                     " (muted build: speaker gets silence)"
+#else
+                     ""
+#endif
+                     );
+        }
+        peak = 0;
+        passes = 0;
+        busy_passes = 0;
+    }
+}
+
 static void sound_task(void *arg)
 {
     bool write_failed = false;
@@ -163,7 +202,11 @@ static void sound_task(void *arg)
 
         xSemaphoreTake(snd_lock, portMAX_DELAY);
         mix_pass();
+        meter_pass();
         xSemaphoreGive(snd_lock);
+#ifdef TAB5_SOUND_MUTE
+        memset(out_buf, 0, sizeof(out_buf));
+#endif
 
         /* Blocks until the I2S driver has room: this is what paces the task. */
         esp_err_t err = codec->i2s_write(out_buf, sizeof(out_buf), &written, portMAX_DELAY);
@@ -312,7 +355,15 @@ void tab5_sound_hw_init(void)
         ESP_LOGE(TAG, "no codec, sound disabled");
         return;
     }
+#ifdef TAB5_SOUND_MUTE
+    codec->set_volume(0);
+    if (codec->set_mute) {
+        codec->set_mute(true);
+    }
+    ESP_LOGW(TAG, "muted build: sound is mixed and metered, the speaker only gets silence");
+#else
     codec->set_volume(SPEAKER_VOLUME);
+#endif
 
     if (xTaskCreatePinnedToCore(sound_task, "doom_sound", 12288, NULL, 6, NULL, 1) != pdPASS) {
         ESP_LOGE(TAG, "could not start the sound task, sound disabled");
