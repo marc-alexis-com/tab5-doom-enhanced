@@ -12,6 +12,7 @@ idf_component_register(
         "tab5_usbpad.c"
         "tab5_imu.c"
         "tab5_cam.c"
+        "tab5_hud.c"
         "tab5_wad.c"
         "lx_hid_parse.c"
     INCLUDE_DIRS "include"
@@ -29,6 +30,12 @@ endif()
 option(TAB5_SOUND_MUTE "Mix sound and music but send silence to the speaker" OFF)
 if(TAB5_SOUND_MUTE)
     target_compile_definitions(${COMPONENT_LIB} PRIVATE TAB5_SOUND_MUTE=1)
+endif()
+
+# Test build: screenshots on the console, and a faked death (the selfie) at 13-40 s.
+option(TAB5_SCREENSHOT "Dump the frame buffer every 15 s and fake a death at 13-40 s" OFF)
+if(TAB5_SCREENSHOT)
+    target_compile_definitions(${COMPONENT_LIB} PRIVATE TAB5_SCREENSHOT=1)
 endif()
 
 # Developer check: serve the flash WAD from PSRAM as if it came from the SD card.

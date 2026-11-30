@@ -51,10 +51,11 @@
 #include "sdkconfig.h"
 #if CONFIG_HW_M5STACK_TAB5
 /* tab5_cam.c, in prboom-esp32-compat (that component depends on this one, not the reverse) */
-#define FACE_W 24
-#define FACE_H 36
+#define FACE_W 35
+#define FACE_H 37
 void tab5_cam_set_palette(const unsigned char *playpal);
 const unsigned char *tab5_cam_face(void);
+#include <string.h>
 #endif
 
 //
@@ -768,14 +769,15 @@ static void ST_doPaletteStuff(void)
 }
 
 #if CONFIG_HW_M5STACK_TAB5
-/* The Tab5's camera in place of Doomguy (tab5_cam.c): drawn over his patch on every frame,
- * in the same rectangle, stretched like the rest of the status bar. */
+/* The Tab5's camera in place of Doomguy (tab5_cam.c): the whole face recess of the bar
+ * (x 143..177, rows 203..239 of the 240-row screen), over his patch, on every frame. */
+#define CAMFACE_X 143
+#define CAMFACE_Y 203
 static void ST_drawCameraFace(void)
 {
   static boolean palette_sent;
   const unsigned char *face;
-  const patchnum_t *p;
-  int x0, y0, y1, x, y;
+  int y;
 
   if (!palette_sent) {
     tab5_cam_set_palette(W_CacheLumpName("PLAYPAL"));
@@ -783,20 +785,11 @@ static void ST_drawCameraFace(void)
     palette_sent = true;
   }
   face = tab5_cam_face();
-  if (!face || !*w_faces.on || *w_faces.inum < 0)
+  if (!face || !*w_faces.on || SCREENHEIGHT != 240)
     return;
-  p = &w_faces.p[*w_faces.inum];
-  x0 = ST_FACESX - p->leftoffset;
-  y0 = (ST_FACESY - p->topoffset) * SCREENHEIGHT / 200;
-  y1 = (ST_FACESY - p->topoffset + p->height) * SCREENHEIGHT / 200;
-  if (x0 < 0 || x0 + p->width > SCREENWIDTH || y0 < 0 || y1 > SCREENHEIGHT || y1 <= y0)
-    return;
-  for (y = y0; y < y1; y++) {
-    byte *dst = screens[0].data + y * screens[0].byte_pitch + x0;
-    const unsigned char *src = face + (y - y0) * FACE_H / (y1 - y0) * FACE_W;
-    for (x = 0; x < p->width; x++)
-      dst[x] = src[x * FACE_W / p->width];
-  }
+  for (y = 0; y < FACE_H; y++)
+    memcpy(screens[0].data + (CAMFACE_Y + y) * screens[0].byte_pitch + CAMFACE_X,
+           face + y * FACE_W, FACE_W);
 }
 #endif
 

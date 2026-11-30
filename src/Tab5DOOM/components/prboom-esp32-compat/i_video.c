@@ -56,6 +56,10 @@
 #include "spi_lcd.h"
 
 #include "esp_heap_caps.h"
+#include "sdkconfig.h"
+#if CONFIG_HW_M5STACK_TAB5
+#include "tab5_hud.h"     /* after PrBoom's headers: its boolean before stdbool */
+#endif
 
 #ifndef pvPortMallocCaps
 #define pvPortMallocCaps(size, caps) heap_caps_malloc((size), (caps))
@@ -137,9 +141,10 @@ void I_FinishUpdate (void)
 		ets_printf("\n");
 	}
 #endif
-#if 1
-	spi_lcd_send(scr);
+#if CONFIG_HW_M5STACK_TAB5
+	tab5_hud_frame(screens[0].data);     /* the death selfie, and the side band's data */
 #endif
+	spi_lcd_send(scr);
 	//Flip framebuffers
 //	if (scr==screena) screens[0].data=screenb; else screens[0].data=screena;
 }

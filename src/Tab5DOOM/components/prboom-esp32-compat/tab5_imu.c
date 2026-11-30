@@ -23,6 +23,8 @@
 #include "bsp/m5stack_tab5.h"
 #include "esp_log.h"
 #include "esp_timer.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
 
 #include "tab5_imu.h"
 #include "tab5_usbpad.h"
@@ -217,6 +219,57 @@ const char *tab5_imu_sensitivity(int step)
     snprintf(msg, sizeof(msg), "GYRO SENSITIVITY %d.%d", sensitivity / 10, sensitivity % 10);
     ESP_LOGI(TAG, "%s", msg);
     return msg;
+}
+
+/*
+ * Face down on a table: the screen's normal points to the floor. The sensor's Z axis is the
+ * screen's normal reversed (M5Stack's demo maps the tablet's Z to the sensor's -Z), so at rest
+ * face up the sensor reads Z = -1 g, and face down Z = +1 g.
+ */
+#define FLIP_ON_G       0.75f
+#define FLIP_OFF_G      0.30f
+#define FLIP_ON_US      500000
+#define FLIP_OFF_US     300000
+
+bool tab5_imu_flipped(void)
+{
+    static bool flipped;
+    static int64_t next, since;
+    int64_t now = esp_timer_get_time();
+    float ax, ay, az;
+
+    if (!imu || now < next) {
+        return flipped;
+    }
+    next = now + 50000;
+    if (bmi270_get_acce_data(imu, &ax, &ay, &az) != ESP_OK) {
+        return flipped;
+    }
+    static int logged;
+    if (logged < 3 && now > 12000000) {
+        ESP_LOGI(TAG, "gravity: x %.2f y %.2f z %.2f g", ax, ay, az);
+        logged++;
+    }
+    bool want = flipped ? az > FLIP_OFF_G : az > FLIP_ON_G;
+    if (want == flipped) {
+        since = 0;
+    } else if (!since) {
+        since = now;
+    } else if (now - since >= (flipped ? FLIP_OFF_US : FLIP_ON_US)) {
+        flipped = want;
+        since = 0;
+        ESP_LOGI(TAG, "tablet %s (z %.2f g)", flipped ? "face down: pause, mute" : "face up again", az);
+    }
+    return flipped;
+}
+
+const char *tab5_imu_status(void)
+{
+    static char s[24];
+    if (!imu) return "NO GYRO";
+    if (!enabled) return "GYRO OFF";
+    snprintf(s, sizeof(s), "GYRO %d.%d", sensitivity / 10, sensitivity % 10);
+    return s;
 }
 
 #endif /* CONFIG_HW_M5STACK_TAB5 */

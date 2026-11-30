@@ -42,9 +42,9 @@ static const char *TAG = "tab5_cam";
 #define CAM_H           720
 #define NBUF            2
 #define FACE_PERIOD_MS  150
-#define CELL            18      /* camera pixels per face pixel: a 432x648 crop */
+#define CELL            14      /* camera pixels per face pixel: a 490x518 crop, centred */
 #define STEP            3       /* samples every STEP pixels inside a cell */
-#define CAM_ROTATION    90      /* 0, 90, 180 or 270: the frame turned to the landscape tablet */
+#define CAM_ROTATION    0       /* 0, 90, 180 or 270: the frame turned to the landscape tablet (90 was a quarter turn too far left, seen on the board) */
 #define CAM_MIRROR      1       /* a front camera: mirror, like a mirror */
 
 static uint8_t *lut;                    /* RGB555 -> palette index, 32 KB in PSRAM */
@@ -52,6 +52,9 @@ static uint8_t palette[768];
 static volatile bool palette_ready;
 static uint8_t face[2][FACE_W * FACE_H];
 static volatile int face_front = -1;    /* index of the buffer to show, -1 before the first */
+static uint8_t *selfie;                 /* SELFIE_W x SELFIE_H, PSRAM */
+static uint16_t (*selfie_rgb)[3];
+static volatile bool selfie_wanted, selfie_ready;
 
 static void build_lut(void)
 {
@@ -79,35 +82,37 @@ static void build_lut(void)
     ESP_LOGI(TAG, "palette table built in %lld ms", (esp_timer_get_time() - t0) / 1000);
 }
 
-/* Face pixel (u, v) of the landscape tablet -> top-left of its cell in the camera frame. */
-static void cell_origin(int u, int v, int *x, int *y)
+/* Pixel (u, v) of a w x h picture of the landscape tablet, cells of `cell` camera pixels, crop
+ * centred -> top-left of its cell in the camera frame. */
+static void cell_origin(int u, int v, int w, int h, int cell, int *x, int *y)
 {
-    if (CAM_MIRROR) u = FACE_W - 1 - u;
-    /* the crop, centred, in the turned frame */
+    if (CAM_MIRROR) u = w - 1 - u;
     int tw = (CAM_ROTATION % 180) ? CAM_H : CAM_W;
     int th = (CAM_ROTATION % 180) ? CAM_W : CAM_H;
-    int tu = (tw - FACE_W * CELL) / 2 + u * CELL;
-    int tv = (th - FACE_H * CELL) / 2 + v * CELL;
+    int tu = (tw - w * cell) / 2 + u * cell;
+    int tv = (th - h * cell) / 2 + v * cell;
     switch (CAM_ROTATION) {
-    case 90:  *x = tv;                  *y = CAM_H - CELL - tu; break;
-    case 180: *x = CAM_W - CELL - tu;   *y = CAM_H - CELL - tv; break;
-    case 270: *x = CAM_W - CELL - tv;   *y = tu;                break;
+    case 90:  *x = tv;                  *y = CAM_H - cell - tu; break;
+    case 180: *x = CAM_W - cell - tu;   *y = CAM_H - cell - tv; break;
+    case 270: *x = CAM_W - cell - tv;   *y = tu;                break;
     default:  *x = tu;                  *y = tv;                break;
     }
 }
 
-static void make_face(const uint16_t *frame, uint8_t *out, uint8_t *grey)
+/* The centre of the frame as a w x h picture in Doom's palette, contrast stretched. rgb is
+ * w * h * 3 words of scratch; grey (optional) gets the luminance before stretching. */
+static void make_picture(const uint16_t *frame, uint8_t *out, int w, int h, int cell, int step,
+                         uint16_t (*rgb)[3], uint8_t *grey)
 {
     int lo = 255, hi = 0;
-    static uint16_t rgb[FACE_W * FACE_H][3];
-    for (int v = 0; v < FACE_H; v++) {
-        for (int u = 0; u < FACE_W; u++) {
+    for (int v = 0; v < h; v++) {
+        for (int u = 0; u < w; u++) {
             int x0, y0;
-            cell_origin(u, v, &x0, &y0);
+            cell_origin(u, v, w, h, cell, &x0, &y0);
             int r = 0, g = 0, b = 0, n = 0;
-            for (int y = y0; y < y0 + CELL; y += STEP) {
+            for (int y = y0; y < y0 + cell; y += step) {
                 const uint16_t *row = frame + y * CAM_W;
-                for (int x = x0; x < x0 + CELL; x += STEP) {
+                for (int x = x0; x < x0 + cell; x += step) {
                     uint16_t p = row[x];
                     r += p >> 11;
                     g += (p >> 5) & 63;
@@ -115,7 +120,7 @@ static void make_face(const uint16_t *frame, uint8_t *out, uint8_t *grey)
                     n++;
                 }
             }
-            int k = v * FACE_W + u;
+            int k = v * w + u;
             rgb[k][0] = r * 8 / n;      /* 0..255 */
             rgb[k][1] = g * 4 / n;
             rgb[k][2] = b * 8 / n;
@@ -125,9 +130,33 @@ static void make_face(const uint16_t *frame, uint8_t *out, uint8_t *grey)
             if (grey) grey[k] = l;
         }
     }
-    /* stretch the contrast: indoor faces come out dull */
-    int span = hi - lo < 32 ? 32 : hi - lo;
-    for (int k = 0; k < FACE_W * FACE_H; k++) {
+    /* stretch the contrast: indoor pictures come out dull */
+    /* grey world: the sensor's own white balance leaves the picture green */
+    {
+        long sr = 0, sg = 0, sb = 0;
+        for (int k = 0; k < w * h; k++) {
+            sr += rgb[k][0];
+            sg += rgb[k][1];
+            sb += rgb[k][2];
+        }
+        long m = (sr + sg + sb) / 3 + 1;
+        int gr = sr ? m * 256 / sr : 256, gg = sg ? m * 256 / sg : 256, gb = sb ? m * 256 / sb : 256;
+        lo = 255;
+        hi = 0;
+        for (int k = 0; k < w * h; k++) {
+            int r = rgb[k][0] * gr >> 8, g = rgb[k][1] * gg >> 8, b = rgb[k][2] * gb >> 8;
+            rgb[k][0] = r > 255 ? 255 : r;
+            rgb[k][1] = g > 255 ? 255 : g;
+            rgb[k][2] = b > 255 ? 255 : b;
+            int l = (rgb[k][0] * 3 + rgb[k][1] * 6 + rgb[k][2]) / 10;
+            if (l < lo) lo = l;
+            if (l > hi) hi = l;
+        }
+    }
+    /* at most 2.5x: a flat scene (a wall, a table) must not turn its noise into colours */
+    int span = hi - lo < 100 ? 100 : hi - lo;
+    if (hi - lo < 100) lo = (lo + hi) / 2 - 50;
+    for (int k = 0; k < w * h; k++) {
         int c[3];
         for (int i = 0; i < 3; i++) {
             int s = (rgb[k][i] - lo) * 255 / span;
@@ -228,7 +257,9 @@ static void cam_task(void *arg)
             next = now + FACE_PERIOD_MS * 1000;
             int back = face_front == 0 ? 1 : 0;
             bool show_ascii = ascii_logged < 2 && now > (ascii_logged ? 20 : 10) * 1000000LL;
-            make_face((const uint16_t *)buf[b.index], face[back], show_ascii ? grey : NULL);
+            static uint16_t face_rgb[FACE_W * FACE_H][3];
+            make_picture((const uint16_t *)buf[b.index], face[back], FACE_W, FACE_H, CELL, STEP,
+                         face_rgb, show_ascii ? grey : NULL);
             face_front = back;
             faces++;
             face_us += esp_timer_get_time() - now;
@@ -236,6 +267,14 @@ static void cam_task(void *arg)
                 log_ascii(grey);
                 ascii_logged++;
             }
+        }
+        if (lut && selfie_wanted && selfie) {
+            /* 160x120 from a 640x480 crop, every pixel of each 4x4 cell */
+            make_picture((const uint16_t *)buf[b.index], selfie, SELFIE_W, SELFIE_H, 4, 2,
+                         selfie_rgb, NULL);
+            selfie_wanted = false;
+            selfie_ready = true;
+            ESP_LOGI(TAG, "death selfie taken");
         }
         ioctl(fd, VIDIOC_QBUF, &b);
 
@@ -271,6 +310,8 @@ void tab5_cam_init(void)
         return;
     }
     ESP_LOGI(TAG, "video init in %lld ms", (esp_timer_get_time() - t0) / 1000);
+    selfie = heap_caps_malloc(SELFIE_W * SELFIE_H, MALLOC_CAP_SPIRAM);
+    selfie_rgb = heap_caps_malloc(SELFIE_W * SELFIE_H * 6, MALLOC_CAP_SPIRAM);
     if (xTaskCreatePinnedToCore(cam_task, "camera", 8192, NULL, 2, NULL, 1) != pdPASS) {
         ESP_LOGE(TAG, "no memory for the camera task");
     }
@@ -288,6 +329,17 @@ const unsigned char *tab5_cam_face(void)
 {
     int f = face_front;
     return f < 0 ? NULL : face[f];
+}
+
+void tab5_cam_request_selfie(void)
+{
+    selfie_ready = false;
+    selfie_wanted = true;
+}
+
+const unsigned char *tab5_cam_selfie(void)
+{
+    return selfie_ready ? selfie : NULL;
 }
 
 #endif /* CONFIG_HW_M5STACK_TAB5 */

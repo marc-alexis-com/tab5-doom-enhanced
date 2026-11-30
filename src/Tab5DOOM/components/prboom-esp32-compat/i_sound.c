@@ -86,6 +86,7 @@ static bool hw_ready;       /* codec and task up */
 /* Speaker level, 0..VOLUME_STEPS, from the - and + keys. 0 at every boot: the board may be
  * switched on where sound is not welcome. At 0 the codec is muted and gets only zeros. */
 static volatile int speaker_level;
+static volatile bool held_silent;   /* tablet face down: zeros, whatever the level */
 static bool sound_ready;    /* engine side initialised */
 static bool music_ready;
 static bool music_playing;
@@ -208,7 +209,7 @@ static void sound_task(void *arg)
         mix_pass();
         meter_pass();
         xSemaphoreGive(snd_lock);
-        if (speaker_level == 0) {
+        if (speaker_level == 0 || held_silent) {
             memset(out_buf, 0, sizeof(out_buf));
         }
 
@@ -537,4 +538,14 @@ const char *tab5_sound_volume_step(int step)
     snprintf(msg, sizeof(msg), "VOLUME %d/%d", level, VOLUME_STEPS);
     return msg;
 #endif
+}
+
+int tab5_sound_level(void)
+{
+    return speaker_level;
+}
+
+void tab5_sound_hold(bool silent)
+{
+    held_silent = silent;
 }

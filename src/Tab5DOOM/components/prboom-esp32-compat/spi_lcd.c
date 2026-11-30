@@ -53,6 +53,7 @@
 #include "bsp/touch.h"
 #include "spi_lcd.h"
 #include "tab5_helpers.h"
+#include "tab5_hud.h"
 
 #define DOOM_W TAB5_DOOM_WIDTH
 #define DOOM_H TAB5_DOOM_HEIGHT
@@ -88,6 +89,7 @@ static uint16_t stage_pal[256];     /* and of the palette it was drawn with */
 static SemaphoreHandle_t stage_free;
 static SemaphoreHandle_t stage_ready;
 static volatile uint32_t engine_wait_us, engine_wait_max_us, engine_copy_us;
+static uint32_t hud_us;             /* side bands, per frame on average */
 
 /* Counters over 5 s windows */
 static int64_t window_start_us;
@@ -126,20 +128,21 @@ static void log_stats(int64_t now)
     ESP_LOGI(TAG,
              "frames=%" PRIu32 " fps=%" PRIu32 ".%02" PRIu32 " frame=%" PRIu32 "/%" PRIu32
              "us palette=%" PRIu32 "us %s=%" PRIu32 "/%" PRIu32 "us vsync_wait=%" PRIu32 "/%" PRIu32
-             "us engine_wait=%" PRIu32 "/%" PRIu32 "us copy=%" PRIu32 "us"
+             "us engine_wait=%" PRIu32 "/%" PRIu32 "us copy=%" PRIu32 "us hud=%" PRIu32 "us"
              " cpu_frames=%" PRIu32 " ppa_fail=%" PRIu32 " flip_timeout=%" PRIu32 " free_int=%u",
              frames, fps_x100 / 100, fps_x100 % 100,
              (uint32_t)(gap_us / n), gap_max_us,
              (uint32_t)(pal_us / n),
              use_ppa ? "ppa" : "cpu_scale", (uint32_t)(scale_us / n), scale_max_us,
              (uint32_t)(wait_us / n), wait_max_us,
-             engine_wait_us / n, engine_wait_max_us, engine_copy_us / n,
+             engine_wait_us / n, engine_wait_max_us, engine_copy_us / n, hud_us / n,
              cpu_frames, ppa_failures, flip_timeouts,
              (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
     frames = cpu_frames = ppa_failures = flip_timeouts = 0;
     pal_us = scale_us = wait_us = gap_us = 0;
     scale_max_us = wait_max_us = gap_max_us = 0;
     engine_wait_us = engine_wait_max_us = engine_copy_us = 0;
+    hud_us = 0;
     window_start_us = now;
 }
 
@@ -211,6 +214,78 @@ void spi_lcd_send(const uint8_t *scr)
     engine_copy_us += (uint32_t)(esp_timer_get_time() - t1);
 }
 
+#ifdef TAB5_SCREENSHOT
+/* Test build: every 15 s from 15 s, what the screen shows, on the console between SHOT lines,
+ * for outils/capture-ecran.py: the palette (P), Doom's 320x240 8-bit frame (G, one line per
+ * row) and both side bands at half resolution, run-length coded (L and R, one line per
+ * landscape row: count byte + RGB565 pairs). Taken from what the CPU wrote: reading the PPA's
+ * output back means invalidating the cache over it, which crashed in a GDMA interrupt. The
+ * console only moves about 11 KB/s, so the lines go out one per frame. */
+static void b64_line(char tag, const uint8_t *in, int len)
+{
+    static const char b64[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    static char out[2048];
+    int o = 0;
+    out[o++] = tag;
+    for (int i = 0; i < len && o < (int)sizeof(out) - 6; i += 3) {
+        uint32_t v = in[i] << 16 | (i + 1 < len ? in[i + 1] << 8 : 0) | (i + 2 < len ? in[i + 2] : 0);
+        out[o++] = b64[v >> 18 & 63];
+        out[o++] = b64[v >> 12 & 63];
+        out[o++] = i + 1 < len ? b64[v >> 6 & 63] : '=';
+        out[o++] = i + 2 < len ? b64[v & 63] : '=';
+    }
+    out[o] = 0;
+    printf("%s\n", out);
+}
+
+static int rle_band(const uint16_t *fb, int lx0, int ly, uint8_t *out)
+{
+    int o = 0;
+    for (int lx = lx0; lx < lx0 + 160;) {
+        uint16_t c = fb[tab5_hud_index(lx, ly)];
+        int n = 1;
+        while (lx + 2 * n < lx0 + 160 && n < 255 && fb[tab5_hud_index(lx + 2 * n, ly)] == c) n++;
+        out[o++] = n;
+        out[o++] = c & 0xff;
+        out[o++] = c >> 8;
+        lx += 2 * n;
+    }
+    return o;
+}
+
+static void screenshot(const uint16_t *fb)
+{
+    static int64_t next = 15000000;
+    static int n, line = -1;
+    static uint8_t *game;
+    static uint16_t pal[256];
+    if (line < 0) {
+        if (esp_timer_get_time() < next) return;
+        next += 15000000;
+        if (!game) game = heap_caps_malloc(DOOM_W * DOOM_H, MALLOC_CAP_SPIRAM);
+        if (!game) return;
+        memcpy(game, stage, DOOM_W * DOOM_H);     /* the frame just drawn, before the engine refills it */
+        memcpy(pal, stage_pal, sizeof(pal));
+        printf("\nSHOT %d BEGIN\n", n++);
+        b64_line('P', (const uint8_t *)pal, sizeof(pal));
+        line = 0;
+        return;
+    }
+    if (line < DOOM_H) {
+        b64_line('G', game + line * DOOM_W, DOOM_W);
+    } else {
+        uint8_t buf[3 * 80];
+        int ly = (line - DOOM_H) * 2;
+        b64_line('L', buf, rle_band(fb, 0, ly, buf));
+        b64_line('R', buf, rle_band(fb, 1120, ly, buf));
+    }
+    if (++line == DOOM_H + 360) {
+        printf("SHOT END\n");
+        line = -1;
+    }
+}
+#endif
+
 static void display_task(void *arg)
 {
     (void)arg;
@@ -264,12 +339,18 @@ static void display_task(void *arg)
         }
         int64_t t3 = esp_timer_get_time();
 
+        int64_t th = esp_timer_get_time();
+        tab5_hud_blit(dst);
+        hud_us += (uint32_t)(esp_timer_get_time() - th);
         /* 3. flip: the driver writes the cache back and scans this buffer from the next refresh */
         esp_lcd_panel_draw_bitmap(panel, 0, IMAGE_Y, PANEL_W, IMAGE_Y + IMAGE_H, dst + IMAGE_Y * PANEL_W);
         xSemaphoreTake(refresh_sem, 0);     /* forget refreshes that ended before the flip */
         flip_pending = true;
         back ^= 1;
 
+#ifdef TAB5_SCREENSHOT
+        screenshot(dst);
+#endif
         frames++;
         pal_us += (uint32_t)(t1 - t0);
         uint32_t wait = (uint32_t)(t2 - t1);
@@ -347,7 +428,7 @@ void spi_lcd_init(void)
 #endif
 
     /* Core 1, below the sound task (6): a late frame is better than a gap in the sound. */
-    if (xTaskCreatePinnedToCore(display_task, "display", 4096, NULL, 4, NULL, 1) != pdPASS) {
+    if (xTaskCreatePinnedToCore(display_task, "display", 8192, NULL, 4, NULL, 1) != pdPASS) {
         ESP_LOGE(TAG, "could not start the display task");
         panel = NULL;
         return;

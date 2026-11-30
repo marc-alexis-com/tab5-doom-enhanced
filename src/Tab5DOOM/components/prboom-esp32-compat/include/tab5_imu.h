@@ -10,3 +10,9 @@ int tab5_aim_turn(void);
 /* Settings, from the keyboard; each returns the message to show. */
 const char *tab5_imu_toggle(void);
 const char *tab5_imu_sensitivity(int step);
+
+#include <stdbool.h>
+/* Whether the tablet lies face down (for half a second). Polled once per tic. */
+bool tab5_imu_flipped(void);
+/* "GYRO 2.0", "GYRO OFF" or "NO GYRO", for the band beside the game. */
+const char *tab5_imu_status(void);

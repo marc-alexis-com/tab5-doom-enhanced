@@ -40,6 +40,7 @@
 #include "tab5_usbpad.h"
 #include "tab5_imu.h"
 #include "tab5_sound.h"
+#include "tab5_hud.h"
 #include "doomstat.h"
 #else
 #include "psxcontroller.h"
@@ -609,6 +610,11 @@ static int tab5ReadTouchMask(void)
 	if (!tab5ReadTouchLandscape(&point.x, &point.y)) {
 		return 0;
 	}
+	/* the buttons drawn in the right band (tab5_hud.c) */
+	mask = tab5_hud_touch(point.x, point.y);
+	if (mask) {
+		return mask;
+	}
 	w = BSP_LCD_V_RES;
 	h = BSP_LCD_H_RES;
 
@@ -730,6 +736,26 @@ void gamepadPoll(void)
 	if (pressed & TAB5_BTN_VOL_DOWN) msg = tab5_sound_volume_step(-1);
 	if (pressed & TAB5_BTN_VOL_UP) msg = tab5_sound_volume_step(+1);
 	if (msg && gamestate == GS_LEVEL) players[consoleplayer].message = msg;
+
+	/* Face down on the table: pause and silence; face up again: the game goes on. */
+	static bool flip_paused;
+	bool flipped = tab5_imu_flipped();
+	tab5_sound_hold(flipped);
+	if (flipped != flip_paused) {
+		bool toggle = flipped ? gamestate == GS_LEVEL && !paused && !menuactive : paused;
+		if (flipped && !toggle) {
+			/* not in a level, or already paused: nothing to undo later */
+		} else {
+			if (toggle) {
+				ev.type = ev_keydown;
+				ev.data1 = key_pause;
+				D_PostEvent(&ev);
+				ev.type = ev_keyup;
+				D_PostEvent(&ev);
+			}
+			flip_paused = flipped;
+		}
+	}
 #endif
 	oldPollJsVal=newJoyVal;
 }

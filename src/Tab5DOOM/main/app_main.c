@@ -29,6 +29,7 @@
 #include "tab5_usbpad.h"
 #include "tab5_imu.h"
 #include "tab5_cam.h"
+#include "tab5_hud.h"
 
 
 extern void jsInit();
@@ -61,6 +62,7 @@ void app_main()
 	tab5_storage_init();
 	tab5_cam_clock_init();
 	spi_lcd_init();
+	tab5_hud_init();
 	jsInit();
 	tab5_imu_init();
 	tab5_sound_hw_init();
