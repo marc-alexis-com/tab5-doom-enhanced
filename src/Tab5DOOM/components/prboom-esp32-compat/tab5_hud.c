@@ -2,14 +2,20 @@
  * The bands beside the game (tablet in landscape, 160 pixels on each side of the 960x720 image),
  * and the death selfie.
  *
- * Engine side (core 0, tab5_hud_frame): every 200 ms, a 76x76 mini-map around the player, map
- * turning so that the player always faces up, from the lines the automap would show (seen, or
- * all with the computer map); every second, the RX8130 clock and the INA226 battery monitor,
- * both only read. The result goes into one of two hud_t, then becomes the current one.
+ * Engine side (core 0, tab5_hud_frame): every 100 ms, a 152x152 mini-map around the player, in
+ * the automap's colours, turning so that the player always faces up, from the lines the automap
+ * would show (seen ones, or all with the computer map); every second, the RX8130 clock and the
+ * INA226 battery monitor. The result goes into one of two hud_t, then becomes the current one.
  *
- * Display side (core 1, tab5_hud_blit): each DPI frame buffer remembers which hud_t it shows;
- * when a newer one is there, the left band is redrawn in it (mini-map at 2x) and written back
- * from the cache. The right band (buttons) never changes: drawn once in each buffer.
+ * Display side (core 1, tab5_hud_blit): each DPI frame buffer remembers which hud_t it shows.
+ * When a newer one is there, the mini-map is written straight into it, panel row by panel row
+ * (a landscape column is a panel row: writing along landscape rows would cross the buffer),
+ * and the text only when it changed. The right band (buttons) is drawn once in each buffer.
+ * Writing the map costs 3 to 8 ms (measured): the PSRAM is shared with the camera's DMA, the
+ * panel's scan-out and the PPA, and the sound task preempts. Hence 10 updates a second.
+ *
+ * At start-up: battery charging on (the BSP leaves it off; M5Stack's demo turns it on), the
+ * INA226 averaging 16 samples, and the RX8130 set to the build time if it was never set.
  */
 #include "sdkconfig.h"
 
@@ -27,6 +33,7 @@
 #include "bsp/m5stack_tab5.h"
 #include "driver/i2c_master.h"
 #include "esp_cache.h"
+#include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_timer.h"
 
@@ -39,18 +46,22 @@
 
 static const char *TAG = "tab5_hud";
 
-#define MAP_N       76          /* mini-map pixels, drawn at 2x */
-#define MAP_SCALE   5           /* map units per mini-map pixel, as a shift: 32 */
-#define LEFT_ROWS   340         /* landscape rows of the left band that change */
+#define MAP_N       152         /* mini-map, panel pixels */
+#define MAP_SCALE   4           /* map units per mini-map pixel, as a shift: 16 */
+#define MAP_X       4           /* landscape position in the left band */
+#define MAP_Y       44
+#define TEXT_Y0     204         /* landscape rows of the text under the map */
+#define TEXT_Y1     316
 
-enum { M_BLACK, M_WALL, M_STEP, M_FLAT, M_PLAYER, M_SECRET };
+/* The automap's palette (am_map.c): red walls, brown floor steps, yellow ceiling steps */
+enum { M_BG, M_WALL, M_FLOOR, M_CEIL, M_PLAYER, M_FRAME };
 static const uint16_t map_rgb[] = {
-    [M_BLACK] = 0x0000, [M_WALL] = 0xC800, [M_STEP] = 0x9A60,
-    [M_FLAT] = 0x4A69, [M_PLAYER] = 0x07E0, [M_SECRET] = 0xF81F,
+    [M_BG] = 0x0841, [M_WALL] = 0xF800, [M_FLOOR] = 0xBBC8,
+    [M_CEIL] = 0xFFE0, [M_PLAYER] = 0xFFFF, [M_FRAME] = 0x52AA,
 };
 
 typedef struct {
-    uint8_t map[MAP_N * MAP_N];
+    uint8_t *map;               /* MAP_N x MAP_N, column-major (a column is a panel row), PSRAM */
     char clock[8];
     char battery[12];
     char power[16];
@@ -62,36 +73,65 @@ typedef struct {
 static hud_t hud[2];
 static volatile int hud_seq;            /* hud[hud_seq & 1] is the current one */
 static int fb_seq[2] = {-1, -1};        /* what each frame buffer shows */
+static char fb_text[2][80];             /* the text each frame buffer shows */
 static uint16_t *fbs[2];
 
 static i2c_master_dev_handle_t rtc, ina;
 
-/* ------------------------------------------------------------------ engine side */
+/* ------------------------------------------------------------------ clock, battery */
 
 static int bcd(uint8_t v)
 {
     return (v >> 4) * 10 + (v & 15);
 }
 
+static uint8_t to_bcd(int v)
+{
+    return (v / 10) << 4 | v % 10;
+}
+
+static bool rtc_read(uint8_t t[7])
+{
+    uint8_t reg = 0x10;
+    if (!rtc || i2c_master_transmit_receive(rtc, &reg, 1, t, 7, 20) != ESP_OK) return false;
+    bool bcd_ok = (t[0] & 0x0f) < 10 && (t[1] & 0x0f) < 10 && (t[2] & 0x0f) < 10 &&
+                  (t[6] & 0x0f) < 10 && (t[6] >> 4) < 10;
+    return bcd_ok && bcd(t[2] & 0x3f) < 24 && bcd(t[1] & 0x7f) < 60 && bcd(t[6]) >= 25;
+}
+
 static void read_clock(hud_t *h)
 {
-    uint8_t reg = 0x10, t[7];
-    if (rtc && i2c_master_transmit_receive(rtc, &reg, 1, t, 7, 20) == ESP_OK) {
-        int hh = bcd(t[2] & 0x3f), mm = bcd(t[1] & 0x7f), year = bcd(t[6]);
-        static bool logged;
-        if (!logged) {
-            ESP_LOGI(TAG, "RX8130 raw: %02x %02x %02x %02x %02x %02x %02x", t[0], t[1], t[2], t[3],
-                     t[4], t[5], t[6]);
-            logged = true;
-        }
-        /* never set: it counts from 2000-01-01 00:00 at power-up */
-        bool bcd_ok = (t[1] & 0x0f) < 10 && (t[2] & 0x0f) < 10 && (t[6] & 0x0f) < 10 && (t[6] >> 4) < 10;
-        if (bcd_ok && hh < 24 && mm < 60 && year >= 25) {
-            snprintf(h->clock, sizeof(h->clock), "%02d:%02d", hh, mm);
-            return;
-        }
+    uint8_t t[7];
+    if (rtc_read(t)) {
+        snprintf(h->clock, sizeof(h->clock), "%02d:%02d", bcd(t[2] & 0x3f), bcd(t[1] & 0x7f));
+    } else {
+        strcpy(h->clock, "--:--");
     }
-    strcpy(h->clock, "--:--");
+}
+
+/* Never set (it counts from a power-up with an invalid year): set it to the build time, the
+ * local time of the computer that built the firmware, a few minutes early at most. */
+static void set_clock_if_unset(void)
+{
+#ifdef TAB5_BUILD_TIME
+    uint8_t t[7];
+    if (!rtc || rtc_read(t)) return;
+    unsigned long long b = TAB5_BUILD_TIME;     /* YYYYMMDDhhmmss */
+    int Y = b / 10000000000ULL % 100, M = b / 100000000 % 100, D = b / 1000000 % 100;
+    int h = b / 10000 % 100, m = b / 100 % 100, s = b % 100;
+    uint8_t reg = 0x1e, ctrl = 0;
+    i2c_master_transmit_receive(rtc, &reg, 1, &ctrl, 1, 20);
+    uint8_t stop[2] = {0x1e, ctrl | 0x40};                          /* STOP while writing */
+    uint8_t date[8] = {0x10, to_bcd(s), to_bcd(m), to_bcd(h), 1, to_bcd(D), to_bcd(M), to_bcd(Y)};
+    uint8_t run[2] = {0x1e, ctrl & ~0x40};
+    uint8_t flags[2] = {0x1d, 0};                                   /* clear VLF and the others */
+    bool ok = i2c_master_transmit(rtc, stop, 2, 20) == ESP_OK &&
+              i2c_master_transmit(rtc, date, 8, 20) == ESP_OK &&
+              i2c_master_transmit(rtc, run, 2, 20) == ESP_OK &&
+              i2c_master_transmit(rtc, flags, 2, 20) == ESP_OK;
+    ESP_LOGI(TAG, "RX8130 was never set: set to the build time 20%02d-%02d-%02d %02d:%02d:%02d (%s)",
+             Y, M, D, h, m, s, ok ? "ok" : "failed");
+#endif
 }
 
 static bool ina_read(uint8_t reg, int16_t *v)
@@ -126,12 +166,14 @@ static void read_battery(hud_t *h)
              (ma < 0 ? -ma : ma) % 1000 / 100);
 }
 
+/* ------------------------------------------------------------------ mini-map */
+
 static void plot(uint8_t *m, int x, int y, uint8_t c)
 {
-    if ((unsigned)x < MAP_N && (unsigned)y < MAP_N) m[y * MAP_N + x] = c;
+    if ((unsigned)x < MAP_N && (unsigned)y < MAP_N) m[x * MAP_N + y] = c;   /* column-major */
 }
 
-/* Liang-Barsky against the square, then Bresenham */
+/* Liang-Barsky against the square, then Bresenham, 2 pixels thick */
 static void line(uint8_t *m, int x0, int y0, int x1, int y1, uint8_t c)
 {
     float t0 = 0, t1 = 1, dx = x1 - x0, dy = y1 - y0;
@@ -154,8 +196,10 @@ static void line(uint8_t *m, int x0, int y0, int x1, int y1, uint8_t c)
     int ax = x0 + t0 * dx, ay = y0 + t0 * dy, bx = x0 + t1 * dx, by = y0 + t1 * dy;
     int sx = ax < bx ? 1 : -1, sy = ay < by ? 1 : -1;
     int ex = bx > ax ? bx - ax : ax - bx, ey = -(by > ay ? by - ay : ay - by), err = ex + ey;
+    bool steep = -ey > ex;
     for (;;) {
         plot(m, ax, ay, c);
+        if (steep) plot(m, ax + 1, ay, c); else plot(m, ax, ay + 1, c);
         if (ax == bx && ay == by) break;
         int e2 = 2 * err;
         if (e2 >= ey) { err += ey; ax += sx; }
@@ -165,7 +209,8 @@ static void line(uint8_t *m, int x0, int y0, int x1, int y1, uint8_t c)
 
 static void build_map(hud_t *h)
 {
-    memset(h->map, M_BLACK, sizeof(h->map));
+    uint8_t *m = h->map;
+    memset(m, M_BG, MAP_N * MAP_N);
     player_t *p = &players[consoleplayer];
     h->in_level = gamestate == GS_LEVEL && p->mo;
     if (!h->in_level) {
@@ -181,6 +226,11 @@ static void build_map(hud_t *h)
         const line_t *l = &lines[i];
         if (l->flags & ML_DONTDRAW) continue;
         if (!(l->flags & ML_MAPPED) && !all) continue;
+        uint8_t col;
+        if (!l->backsector || (l->flags & ML_SECRET)) col = M_WALL;
+        else if (l->backsector->floorheight != l->frontsector->floorheight) col = M_FLOOR;
+        else if (l->backsector->ceilingheight != l->frontsector->ceilingheight) col = M_CEIL;
+        else continue;                          /* like the automap: nothing to see */
         int x[2] = {l->v1->x >> FRACBITS, l->v2->x >> FRACBITS};
         int y[2] = {l->v1->y >> FRACBITS, l->v2->y >> FRACBITS};
         if ((x[0] < px - range && x[1] < px - range) || (x[0] > px + range && x[1] > px + range) ||
@@ -196,19 +246,15 @@ static void build_map(hud_t *h)
             sxy[k][0] = MAP_N / 2 + (int)(rx >> MAP_SCALE);
             sxy[k][1] = MAP_N / 2 - (int)(fy >> MAP_SCALE);
         }
-        uint8_t col = !l->backsector ? M_WALL
-                    : (l->flags & ML_SECRET) ? M_WALL
-                    : l->backsector->floorheight != l->frontsector->floorheight ? M_STEP : M_FLAT;
-        line(h->map, sxy[0][0], sxy[0][1], sxy[1][0], sxy[1][1], col);
+        line(m, sxy[0][0], sxy[0][1], sxy[1][0], sxy[1][1], col);
     }
-    /* the player: an arrow pointing up */
-    for (int k = 0; k < 5; k++) {
-        plot(h->map, MAP_N / 2, MAP_N / 2 - 2 + k, M_PLAYER);
-        if (k < 3) {
-            plot(h->map, MAP_N / 2 - k, MAP_N / 2 - 2 + k, M_PLAYER);
-            plot(h->map, MAP_N / 2 + k, MAP_N / 2 - 2 + k, M_PLAYER);
-        }
-    }
+    /* the player: the automap's arrow, pointing up */
+    static const signed char arrow[][4] = {
+        {0, -8, 0, 8}, {0, -8, -4, -4}, {0, -8, 4, -4}, {-3, 6, 0, 3}, {3, 6, 0, 3},
+    };
+    for (unsigned k = 0; k < sizeof(arrow) / sizeof(arrow[0]); k++)
+        line(m, MAP_N / 2 + arrow[k][0], MAP_N / 2 + arrow[k][1], MAP_N / 2 + arrow[k][2],
+             MAP_N / 2 + arrow[k][3], M_PLAYER);
 }
 
 /* -------------------------------------------------------------- the death selfie */
@@ -252,18 +298,23 @@ static void death_selfie(uint8_t *screen)
     selfie_text(screen, 160 - 4 * 16, y0 + SELFIE_H + 8, "YOU DIED", 176);
 }
 
+/* ------------------------------------------------------------------ engine side */
+
 void tab5_hud_frame(uint8_t *screen)
 {
     static int64_t next_map, next_slow;
     int64_t now = esp_timer_get_time();
 
     death_selfie(screen);
-    if (now < next_map) return;
-    next_map = now + 200000;
+    if (now < next_map || !hud[0].map || !hud[1].map) return;
+    next_map = now + 100000;
 
     int seq = hud_seq;
     hud_t *h = &hud[(seq + 1) & 1];
-    *h = hud[seq & 1];                  /* keeps clock and battery between slow reads */
+    const hud_t *cur = &hud[seq & 1];
+    memcpy(h->clock, cur->clock, sizeof(h->clock));
+    memcpy(h->battery, cur->battery, sizeof(h->battery));
+    memcpy(h->power, cur->power, sizeof(h->power));
     build_map(h);
     if (now >= next_slow) {
         next_slow = now + 1000000;
@@ -279,59 +330,58 @@ void tab5_hud_frame(uint8_t *screen)
 
 void tab5_hud_init(void)
 {
+    for (int i = 0; i < 2; i++) {
+        hud[i].map = heap_caps_calloc(1, MAP_N * MAP_N, MALLOC_CAP_SPIRAM);
+    }
     i2c_master_bus_handle_t bus = bsp_i2c_get_handle();
     const i2c_device_config_t rtc_cfg = {.dev_addr_length = I2C_ADDR_BIT_LEN_7, .device_address = 0x32, .scl_speed_hz = 400000};
     const i2c_device_config_t ina_cfg = {.dev_addr_length = I2C_ADDR_BIT_LEN_7, .device_address = 0x41, .scl_speed_hz = 400000};
     if (i2c_master_bus_add_device(bus, &rtc_cfg, &rtc) != ESP_OK) rtc = NULL;
     if (i2c_master_bus_add_device(bus, &ina_cfg, &ina) != ESP_OK) ina = NULL;
+
+    /* Charging on, as M5Stack's demo does (the BSP's start-up leaves CHG_EN low). */
+    bsp_set_charge_qc_en(true);
+    bsp_set_charge_en(true);
+    /* INA226: average 16 samples, 1.1 ms conversions, shunt and bus continuous (0x4527) */
+    if (ina) {
+        uint8_t cfg[3] = {0x00, 0x45, 0x27};
+        i2c_master_transmit(ina, cfg, 3, 20);
+    }
+    set_clock_if_unset();
+
     read_clock(&hud[0]);
     read_battery(&hud[0]);
     strcpy(hud[0].sound, "MUTED");
-    ESP_LOGI(TAG, "clock %s, %s %s (both only read)", hud[0].clock, hud[0].battery, hud[0].power);
+    ESP_LOGI(TAG, "clock %s, %s %s, charging on", hud[0].clock, hud[0].battery, hud[0].power);
 }
 
 /* ------------------------------------------------------------------ display side */
-
-/* The left band's changing part, rendered once per new hud_t in portrait layout: scratch row r
- * is panel row 1120 + r (landscape column 159 - r), scratch column = landscape row. */
-#define SCR_ROWS 160
-static uint16_t *scratch;
-static int scratch_seq = -1;
-
-static inline void sput(int lx, int ly, uint16_t c)
-{
-    if ((unsigned)lx < 160 && (unsigned)ly < LEFT_ROWS) scratch[(159 - lx) * LEFT_ROWS + ly] = c;
-}
 
 static void put(uint16_t *fb, int lx, int ly, uint16_t c)
 {
     if ((unsigned)lx < 1280 && (unsigned)ly < 720) fb[tab5_hud_index(lx, ly)] = c;
 }
 
-static void stext(int lx, int ly, const char *s, int scale, uint16_t c)
-{
-    for (; *s; s++, lx += 8 * scale) {
-        const unsigned char *g = font8x8_basic[(unsigned char)*s & 0x7f];
-        /* landscape rows are scratch columns: inner loop along them */
-        for (int k = 0; k < 8 * scale; k++)
-            for (int r = 0; r < 8 * scale; r++)
-                if (g[r / scale] & (1 << (k / scale))) sput(lx + k, ly + r, c);
-    }
-}
-
-static void stext_centred(int ly, const char *s, int scale, uint16_t c)
-{
-    stext((160 - (int)strlen(s) * 8 * scale) / 2, ly, s, scale, c);
-}
-
+/* Text along landscape rows; the inner loop runs along panel rows (memory order). */
 static void text(uint16_t *fb, int lx, int ly, const char *s, int scale, uint16_t c)
 {
     for (; *s; s++, lx += 8 * scale) {
         const unsigned char *g = font8x8_basic[(unsigned char)*s & 0x7f];
-        for (int r = 0; r < 8 * scale; r++)
-            for (int k = 0; k < 8 * scale; k++)
+        for (int k = 0; k < 8 * scale; k++)
+            for (int r = 0; r < 8 * scale; r++)
                 if (g[r / scale] & (1 << (k / scale))) put(fb, lx + k, ly + r, c);
     }
+}
+
+static void text_centred(uint16_t *fb, int band_x, int ly, const char *s, int scale, uint16_t c)
+{
+    text(fb, band_x + (160 - (int)strlen(s) * 8 * scale) / 2, ly, s, scale, c);
+}
+
+/* Clear landscape rows y0..y1 of the left band, panel row by panel row */
+static void clear_left(uint16_t *fb, int y0, int y1)
+{
+    for (int lx = 0; lx < 160; lx++) memset(&fb[tab5_hud_index(lx, y0)], 0, (y1 - y0) * 2);
 }
 
 static const struct { const char *label; int mask; } buttons[6] = {
@@ -349,29 +399,31 @@ static void draw_buttons(uint16_t *fb)
                 bool border = y < y0 + 9 || y >= y0 + 111 || x < 1129 || x >= 1271;
                 put(fb, x, y, border ? edge : (b == 5 ? 0x2000 : 0x0000));
             }
-        const char *s = buttons[b].label;
-        text(fb, 1120 + (160 - (int)strlen(s) * 16) / 2, y0 + 52, s, 2, 0xE71C);
+        text_centred(fb, 1120, y0 + 52, buttons[b].label, 2, 0xE71C);
     }
 }
 
-static void render_left(const hud_t *h)
+static void draw_text(uint16_t *fb, const hud_t *h)
 {
-    memset(scratch, 0, SCR_ROWS * LEFT_ROWS * 2);
-    stext_centred(10, h->clock, 3, 0xE71C);
-    /* mini-map, 2x, with a thin frame; scratch rows are landscape columns */
-    const int mx = (160 - 2 * MAP_N) / 2, my = 48;
-    for (int x = -2; x < 2 * MAP_N + 2; x++) {
-        uint16_t *col = &scratch[(159 - (mx + x)) * LEFT_ROWS + my];
-        for (int y = -2; y < 2 * MAP_N + 2; y++) {
-            bool frame = x < 0 || y < 0 || x >= 2 * MAP_N || y >= 2 * MAP_N;
-            col[y] = frame ? 0x4208 : map_rgb[h->map[(y / 2) * MAP_N + x / 2]];
+    clear_left(fb, 0, MAP_Y - 2);
+    clear_left(fb, TEXT_Y0, TEXT_Y1);
+    text_centred(fb, 0, 8, h->clock, 3, 0xE71C);
+    text_centred(fb, 0, 212, h->battery, 2, 0xE71C);
+    text_centred(fb, 0, 236, h->power, 1, 0x8410);
+    text_centred(fb, 0, 262, h->sound, 2, h->sound[0] == 'M' ? 0xC800 : 0x07E0);
+    text_centred(fb, 0, 290, h->gyro, 1, 0x8410);
+}
+
+static void draw_map(uint16_t *fb, const hud_t *h)
+{
+    for (int x = -2; x < MAP_N + 2; x++) {
+        uint16_t *row = &fb[tab5_hud_index(MAP_X + x, MAP_Y)];     /* one panel row */
+        for (int y = -2; y < MAP_N + 2; y++) {
+            bool frame = x < 0 || y < 0 || x >= MAP_N || y >= MAP_N;
+            row[y] = frame ? map_rgb[M_FRAME] : map_rgb[h->map[x * MAP_N + y]];
         }
     }
-    if (!h->in_level) stext_centred(my + MAP_N - 4, "NO MAP", 1, 0x8410);
-    stext_centred(216, h->battery, 2, 0xE71C);
-    stext_centred(240, h->power, 1, 0x8410);
-    stext_centred(268, h->sound, 2, h->sound[0] == 'M' ? 0xC800 : 0x07E0);
-    stext_centred(298, h->gyro, 1, 0x8410);
+    if (!h->in_level) text_centred(fb, 0, MAP_Y + MAP_N / 2 - 4, "NO MAP", 1, 0x8410);
 }
 
 void tab5_hud_blit(uint16_t *fb)
@@ -383,26 +435,18 @@ void tab5_hud_blit(uint16_t *fb)
         draw_buttons(fb);
         esp_cache_msync(fb, 720 * 160 * 2, ESP_CACHE_MSYNC_FLAG_DIR_C2M | ESP_CACHE_MSYNC_FLAG_UNALIGNED);
     }
-    if (!scratch) {
-        scratch = heap_caps_malloc(SCR_ROWS * LEFT_ROWS * 2, MALLOC_CAP_SPIRAM);
-        if (!scratch) return;
-    }
     int seq = hud_seq;
-    if (seq == fb_seq[i]) return;
-    if (seq != scratch_seq) {
-        int64_t t0 = esp_timer_get_time();
-        render_left(&hud[seq & 1]);
-        scratch_seq = seq;
-        static int64_t log_at;
-        if (t0 > log_at) {
-            ESP_LOGI(TAG, "left band rendered in %lld us", esp_timer_get_time() - t0);
-            log_at = t0 + 5000000;
-        }
-    }
+    if (seq == fb_seq[i] || !hud[0].map || !hud[1].map) return;
     fb_seq[i] = seq;
-    for (int r = 0; r < SCR_ROWS; r++) {
-        memcpy(&fb[(1120 + r) * 720], &scratch[r * LEFT_ROWS], LEFT_ROWS * 2);
+    const hud_t *h = &hud[seq & 1];
+    draw_map(fb, h);
+    char now[80];
+    snprintf(now, sizeof(now), "%s|%s|%s|%s|%s", h->clock, h->battery, h->power, h->sound, h->gyro);
+    if (strcmp(now, fb_text[i]) != 0) {
+        strcpy(fb_text[i], now);
+        draw_text(fb, h);
     }
+    /* the left band is panel rows 1120..1279 */
     esp_cache_msync(fb + 1120 * 720, 160 * 720 * 2, ESP_CACHE_MSYNC_FLAG_DIR_C2M | ESP_CACHE_MSYNC_FLAG_UNALIGNED);
 }
 

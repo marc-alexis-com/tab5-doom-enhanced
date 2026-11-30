@@ -468,6 +468,9 @@ static void tab5KeyboardInit(void)
 	ESP_LOGI(TAG, "Tab5 Keyboard ready in Normal mode");
 }
 
+/* Keys pressed since gamepadPoll() last looked: a tap shorter than a poll still counts. */
+static int tab5_kb_taps;
+
 static int tab5ReadKeyboardMask(void)
 {
 	static int keyboard_mask;
@@ -531,7 +534,8 @@ static int tab5ReadKeyboardMask(void)
 			uint8_t row = (raw_event >> 4) & 0x07;
 			uint8_t col = raw_event & 0x0f;
 			int key_mask = tab5KeyboardMatrixToMask(row, col);
-			keyboard_mask = tab5_key_update(&tab5_kb_keys, row, col, pressed, (uint16_t)key_mask);
+			keyboard_mask = tab5_key_update(&tab5_kb_keys, row, col, pressed, (uint32_t)key_mask);
+			if (pressed) tab5_kb_taps |= key_mask;
 			ESP_LOGD(TAG, "Tab5 Keyboard NORMAL raw=0x%02x pressed=%u row=%u col=%u key_mask=0x%03x mask=0x%03x",
 			         raw_event, pressed, row, col, key_mask, keyboard_mask);
 			continue;
@@ -546,6 +550,7 @@ static int tab5ReadKeyboardMask(void)
 			break;
 		}
 		keyboard_mask = tab5KeyboardHidToMask(event[0], event[1]);
+		tab5_kb_taps |= keyboard_mask;
 		ESP_LOGD(TAG, "Tab5 Keyboard HID mod=0x%02x key=0x%02x mask=0x%03x",
 		         event[0], event[1], keyboard_mask);
 	}
@@ -728,7 +733,8 @@ void gamepadPoll(void)
 	}
 
 #if CONFIG_HW_M5STACK_TAB5
-	int pressed = newJoyVal & ~oldPollJsVal;
+	int pressed = (newJoyVal & ~oldPollJsVal) | (tab5_kb_taps & ~oldPollJsVal);
+	tab5_kb_taps = 0;
 	const char *msg = NULL;
 	if (pressed & TAB5_BTN_GYRO) msg = tab5_imu_toggle();
 	if (pressed & TAB5_BTN_SENS_DOWN) msg = tab5_imu_sensitivity(-1);

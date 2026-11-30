@@ -8,18 +8,19 @@
 #define TAB5_DOOM_HEIGHT 240
 #define TAB5_DOOM_SCALE 3
 
+/* 32 bits: the TAB5_BTN_* masks go past bit 15 (volume up is bit 16). */
 typedef struct {
-    uint16_t keys[5 * 14];
-    uint16_t mask;
+    uint32_t keys[5 * 14];
+    uint32_t mask;
 } tab5_key_state_t;
 
 /* Track physical keys separately: several keys can hold the same action. */
-static inline uint16_t tab5_key_update(tab5_key_state_t *state, unsigned row,
-                                       unsigned col, bool pressed, uint16_t mask)
+static inline uint32_t tab5_key_update(tab5_key_state_t *state, unsigned row,
+                                       unsigned col, bool pressed, uint32_t mask)
 {
     if (row >= 5 || col >= 14) return state->mask;
     unsigned key = row * 14 + col;
-    uint16_t value = pressed ? mask : 0;
+    uint32_t value = pressed ? mask : 0;
     if (state->keys[key] == value) return state->mask;
     state->keys[key] = value;
     state->mask = 0;

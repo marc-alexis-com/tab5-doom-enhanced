@@ -32,6 +32,12 @@ if(TAB5_SOUND_MUTE)
     target_compile_definitions(${COMPONENT_LIB} PRIVATE TAB5_SOUND_MUTE=1)
 endif()
 
+# Build time (YYYYMMDDhhmmss, local time of the building computer): sets the RX8130 if it was
+# never set. outils/build.sh passes it.
+if(TAB5_BUILD_TIME)
+    target_compile_definitions(${COMPONENT_LIB} PRIVATE TAB5_BUILD_TIME=${TAB5_BUILD_TIME}ULL)
+endif()
+
 # Test build: screenshots on the console, and a faked death (the selfie) at 13-40 s.
 option(TAB5_SCREENSHOT "Dump the frame buffer every 15 s and fake a death at 13-40 s" OFF)
 if(TAB5_SCREENSHOT)
