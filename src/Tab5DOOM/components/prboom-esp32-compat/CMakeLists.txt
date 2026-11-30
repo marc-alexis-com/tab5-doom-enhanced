@@ -13,6 +13,7 @@ idf_component_register(
         "tab5_imu.c"
         "tab5_cam.c"
         "tab5_hud.c"
+        "tab5_hud_theme.c"
         "tab5_wad.c"
         "lx_hid_parse.c"
     INCLUDE_DIRS "include"

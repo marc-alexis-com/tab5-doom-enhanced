@@ -1,18 +1,19 @@
 /*
  * The bands beside the game (tablet in landscape, 160 pixels on each side of the 960x720 image),
- * and the death selfie.
+ * the help screen and the death selfie.
  *
- * Engine side (core 0, tab5_hud_frame): every 100 ms, a 152x152 mini-map around the player, in
- * the automap's colours, turning so that the player always faces up, from the lines the automap
- * would show (seen ones, or all with the computer map); every second, the RX8130 clock and the
- * INA226 battery monitor. The result goes into one of two hud_t, then becomes the current one.
+ * Their look comes from the WAD (tab5_hud_theme.c, built once by the engine): a dark floor flat,
+ * bevelled panels, Doom's message font and the status bar's red digits.
  *
- * Display side (core 1, tab5_hud_blit): each DPI frame buffer remembers which hud_t it shows.
- * When a newer one is there, the mini-map is written straight into it, panel row by panel row
- * (a landscape column is a panel row: writing along landscape rows would cross the buffer),
- * and the text only when it changed. The right band (buttons) is drawn once in each buffer.
- * Writing the map costs 3 to 8 ms (measured): the PSRAM is shared with the camera's DMA, the
- * panel's scan-out and the PPA, and the sound task preempts. Hence 10 updates a second.
+ * Engine side (core 0, tab5_hud_frame): every 30 ms, a 152x160 mini-map around the player in
+ * the automap's colours (red walls, brown floor steps, yellow ceiling steps, white arrow),
+ * turning so that the player faces up (monsters as dots were tried: confetti all over); every second, the RX8130 clock
+ * and the INA226 battery monitor. The result goes into one of two hud_t.
+ *
+ * Display side (core 1, tab5_hud_blit): each DPI frame buffer keeps what its map shows and only
+ * the pixels that changed are written (writing all of them cost 3 to 8 ms: this PSRAM is shared
+ * with the camera, the scan-out and the PPA). Text is redrawn only when it changes, buttons only
+ * when pressed or released.
  *
  * At start-up: battery charging on (the BSP leaves it off; M5Stack's demo turns it on), the
  * INA226 averaging 16 samples, and the RX8130 set to the build time if it was never set.
@@ -41,27 +42,23 @@
 #include "gamepad.h"
 #include "tab5_cam.h"
 #include "tab5_hud.h"
+#include "tab5_hud_theme.h"
 #include "tab5_imu.h"
 #include "tab5_sound.h"
 
 static const char *TAG = "tab5_hud";
 
-#define MAP_N       152         /* mini-map, panel pixels */
 #define MAP_SCALE   4           /* map units per mini-map pixel, as a shift: 16 */
-#define MAP_X       4           /* landscape position in the left band */
-#define MAP_Y       44
-#define TEXT_Y0     204         /* landscape rows of the text under the map */
-#define TEXT_Y1     316
+#define TOP_Y1      MAP_FRAME_Y /* clock: landscape rows 0..55 */
+#define STATS_Y0    228         /* battery, volume, gyro: rows 228..599 */
+#define STATS_Y1    600
 
-/* The automap's palette (am_map.c): red walls, brown floor steps, yellow ceiling steps */
-enum { M_BG, M_WALL, M_FLOOR, M_CEIL, M_PLAYER, M_FRAME };
-static const uint16_t map_rgb[] = {
-    [M_BG] = 0x0841, [M_WALL] = 0xF800, [M_FLOOR] = 0xBBC8,
-    [M_CEIL] = 0xFFE0, [M_PLAYER] = 0xFFFF, [M_FRAME] = 0x52AA,
-};
+/* The automap's palette indices (am_map.c) */
+enum { M_BG = 0, M_WALL = 176, M_FLOOR = 64, M_CEIL = 231, M_PLAYER = 209 };
 
 typedef struct {
-    uint8_t *map;               /* MAP_N x MAP_N, column-major (a column is a panel row), PSRAM */
+    uint8_t *map;               /* MAP_W x MAP_H palette indices, column-major (a column is a
+                                 * panel row), PSRAM */
     char clock[8];
     char battery[12];
     char power[16];
@@ -72,10 +69,7 @@ typedef struct {
 
 static hud_t hud[2];
 static volatile int hud_seq;            /* hud[hud_seq & 1] is the current one */
-static int fb_seq[2] = {-1, -1};        /* what each frame buffer shows */
-static char fb_text[2][80];             /* the text each frame buffer shows */
-static uint16_t *fbs[2];
-
+static volatile bool theme_ok;
 static i2c_master_dev_handle_t rtc, ina;
 static volatile bool help_shown;
 
@@ -171,15 +165,15 @@ static void read_battery(hud_t *h)
 
 static void plot(uint8_t *m, int x, int y, uint8_t c)
 {
-    if ((unsigned)x < MAP_N && (unsigned)y < MAP_N) m[x * MAP_N + y] = c;   /* column-major */
+    if ((unsigned)x < MAP_W && (unsigned)y < MAP_H) m[x * MAP_H + y] = c;
 }
 
-/* Liang-Barsky against the square, then Bresenham, 2 pixels thick */
+/* Liang-Barsky against the rectangle, then Bresenham, 2 pixels thick */
 static void line(uint8_t *m, int x0, int y0, int x1, int y1, uint8_t c)
 {
     float t0 = 0, t1 = 1, dx = x1 - x0, dy = y1 - y0;
     const float p[4] = {-dx, dx, -dy, dy};
-    const float q[4] = {x0, MAP_N - 1 - x0, y0, MAP_N - 1 - y0};
+    const float q[4] = {x0, MAP_W - 1 - x0, y0, MAP_H - 1 - y0};
     for (int i = 0; i < 4; i++) {
         if (p[i] == 0) {
             if (q[i] < 0) return;
@@ -208,10 +202,20 @@ static void line(uint8_t *m, int x0, int y0, int x1, int y1, uint8_t c)
     }
 }
 
+/* map coordinates -> mini-map pixel, player at the centre facing up */
+static void to_map(int x, int y, int px, int py, int s, int c, int *mx, int *my)
+{
+    long dx = x - px, dy = y - py;
+    long rx = (dx * s - dy * c) >> FRACBITS;
+    long fy = (dx * c + dy * s) >> FRACBITS;
+    *mx = MAP_W / 2 + (int)(rx >> MAP_SCALE);
+    *my = MAP_H / 2 - (int)(fy >> MAP_SCALE);
+}
+
 static void build_map(hud_t *h)
 {
     uint8_t *m = h->map;
-    memset(m, M_BG, MAP_N * MAP_N);
+    memset(m, M_BG, MAP_W * MAP_H);
     player_t *p = &players[consoleplayer];
     h->in_level = gamestate == GS_LEVEL && p->mo;
     if (!h->in_level) {
@@ -220,7 +224,7 @@ static void build_map(hud_t *h)
     int px = p->mo->x >> FRACBITS, py = p->mo->y >> FRACBITS;
     int fa = p->mo->angle >> ANGLETOFINESHIFT;
     int s = finesine[fa], c = finecosine[fa];   /* FRACUNIT = 1.0 */
-    int range = (MAP_N << MAP_SCALE) * 3 / 4;   /* farther than any corner */
+    int range = (MAP_H << MAP_SCALE) * 3 / 4;   /* farther than any corner */
     bool all = p->powers[pw_allmap] != 0;
 
     for (int i = 0; i < numlines; i++) {
@@ -238,24 +242,18 @@ static void build_map(hud_t *h)
             (y[0] < py - range && y[1] < py - range) || (y[0] > py + range && y[1] > py + range)) {
             continue;
         }
-        int sxy[2][2];
-        for (int k = 0; k < 2; k++) {
-            /* player's right = screen right, player's front = screen up */
-            long dx = x[k] - px, dy = y[k] - py;
-            long rx = (dx * s - dy * c) >> FRACBITS;
-            long fy = (dx * c + dy * s) >> FRACBITS;
-            sxy[k][0] = MAP_N / 2 + (int)(rx >> MAP_SCALE);
-            sxy[k][1] = MAP_N / 2 - (int)(fy >> MAP_SCALE);
-        }
-        line(m, sxy[0][0], sxy[0][1], sxy[1][0], sxy[1][1], col);
+        int ax, ay, bx, by;
+        to_map(x[0], y[0], px, py, s, c, &ax, &ay);
+        to_map(x[1], y[1], px, py, s, c, &bx, &by);
+        line(m, ax, ay, bx, by, col);
     }
     /* the player: the automap's arrow, pointing up */
     static const signed char arrow[][4] = {
-        {0, -8, 0, 8}, {0, -8, -4, -4}, {0, -8, 4, -4}, {-3, 6, 0, 3}, {3, 6, 0, 3},
+        {0, -9, 0, 9}, {0, -9, -5, -4}, {0, -9, 5, -4}, {-4, 7, 0, 3}, {4, 7, 0, 3},
     };
     for (unsigned k = 0; k < sizeof(arrow) / sizeof(arrow[0]); k++)
-        line(m, MAP_N / 2 + arrow[k][0], MAP_N / 2 + arrow[k][1], MAP_N / 2 + arrow[k][2],
-             MAP_N / 2 + arrow[k][3], M_PLAYER);
+        line(m, MAP_W / 2 + arrow[k][0], MAP_H / 2 + arrow[k][1], MAP_W / 2 + arrow[k][2],
+             MAP_H / 2 + arrow[k][3], M_PLAYER);
 }
 
 /* -------------------------------------------------------------- the death selfie */
@@ -301,11 +299,6 @@ static void death_selfie(uint8_t *screen)
 }
 
 /* ------------------------------------------------------------------ the help screen */
-
-void tab5_hud_toggle_help(void)
-{
-    help_shown = !help_shown;
-}
 
 /* Every control, over the view (palette indices: 4 white, 176 red, 231 yellow, 0 black). */
 static void draw_help(uint8_t *screen)
@@ -360,12 +353,17 @@ static void draw_help(uint8_t *screen)
 void tab5_hud_frame(uint8_t *screen)
 {
     static int64_t next_map, next_slow;
+    static bool theme_tried;
     int64_t now = esp_timer_get_time();
 
+    if (!theme_tried) {
+        theme_tried = true;
+        theme_ok = theme_build();       /* the WAD is loaded by the first frame */
+    }
     death_selfie(screen);
     if (help_shown) draw_help(screen);
     if (now < next_map || !hud[0].map || !hud[1].map) return;
-    next_map = now + 100000;
+    next_map = now + 30000;
 
     int seq = hud_seq;
     hud_t *h = &hud[(seq + 1) & 1];
@@ -380,7 +378,7 @@ void tab5_hud_frame(uint8_t *screen)
         read_battery(h);
     }
     int lvl = tab5_sound_level();
-    if (lvl) snprintf(h->sound, sizeof(h->sound), "VOL %d", lvl);
+    if (lvl) snprintf(h->sound, sizeof(h->sound), "%d", lvl);
     else strcpy(h->sound, "MUTED");
     snprintf(h->gyro, sizeof(h->gyro), "%s", tab5_imu_status());
     hud_seq = seq + 1;
@@ -389,7 +387,7 @@ void tab5_hud_frame(uint8_t *screen)
 void tab5_hud_init(void)
 {
     for (int i = 0; i < 2; i++) {
-        hud[i].map = heap_caps_calloc(1, MAP_N * MAP_N, MALLOC_CAP_SPIRAM);
+        hud[i].map = heap_caps_calloc(1, MAP_W * MAP_H, MALLOC_CAP_SPIRAM);
     }
     i2c_master_bus_handle_t bus = bsp_i2c_get_handle();
     const i2c_device_config_t rtc_cfg = {.dev_addr_length = I2C_ADDR_BIT_LEN_7, .device_address = 0x32, .scl_speed_hz = 400000};
@@ -415,147 +413,119 @@ void tab5_hud_init(void)
 
 /* ------------------------------------------------------------------ display side */
 
-static void put(uint16_t *fb, int lx, int ly, uint16_t c)
-{
-    if ((unsigned)lx < 1280 && (unsigned)ly < 720) fb[tab5_hud_index(lx, ly)] = c;
-}
+#define LEFT(fb) ((fb) + 1120 * 720)    /* the left band: panel rows 1120..1279 */
 
-/* Text along landscape rows; the inner loop runs along panel rows (memory order). */
-static void text(uint16_t *fb, int lx, int ly, const char *s, int scale, uint16_t c)
-{
-    for (; *s; s++, lx += 8 * scale) {
-        const unsigned char *g = font8x8_basic[(unsigned char)*s & 0x7f];
-        for (int k = 0; k < 8 * scale; k++)
-            for (int r = 0; r < 8 * scale; r++)
-                if (g[r / scale] & (1 << (k / scale))) put(fb, lx + k, ly + r, c);
-    }
-}
-
-static void text_centred(uint16_t *fb, int band_x, int ly, const char *s, int scale, uint16_t c)
-{
-    text(fb, band_x + (160 - (int)strlen(s) * 8 * scale) / 2, ly, s, scale, c);
-}
-
-/* Clear landscape rows y0..y1 of the left band, panel row by panel row */
-static void clear_left(uint16_t *fb, int y0, int y1)
-{
-    for (int lx = 0; lx < 160; lx++) memset(&fb[tab5_hud_index(lx, y0)], 0, (y1 - y0) * 2);
-}
-
-/* A word in big, what it does in small under it (the three-letter labels said nothing). */
-static const struct { const char *label, *what; int mask; } buttons[6] = {
-    {"MENU", "pause", TAB5_BTN_ESCAPE},
-    {"MAP", "automap", TAB5_BTN_MAP},
-    {"GUN", "switch", TAB5_BTN_WEAPON},
-    {"OPEN", "doors", TAB5_BTN_USE},
-    {"RUN", "hold", TAB5_BTN_SPEED},
-    {"FIRE", "shoot", TAB5_BTN_FIRE},
+static const int button_mask[6] = {
+    TAB5_BTN_ESCAPE, TAB5_BTN_MAP, TAB5_BTN_WEAPON, TAB5_BTN_USE, TAB5_BTN_SPEED, TAB5_BTN_FIRE,
 };
-static volatile int pressed_mask;       /* buttons held, from gamepadPoll() */
-static int drawn_pressed[2] = {-1, -1}; /* what each frame buffer shows */
+
+static uint16_t *fbs[2];
+static int fb_seq[2] = {-1, -1};        /* the hud_t each frame buffer shows */
+static char fb_text[2][96];             /* its text */
+static int fb_pressed[2];               /* its lit buttons */
+static uint8_t *fb_map[2];              /* its map, as palette indices */
+static volatile int pressed_mask;
 
 void tab5_hud_pressed(int mask)
 {
     pressed_mask = mask;
 }
 
-static void draw_button(uint16_t *fb, int b, bool down)
+void tab5_hud_toggle_help(void)
 {
-    int y0 = b * 120;
-    uint16_t edge = b == 5 ? 0xF800 : 0x8000;
-    uint16_t fill = down ? (b == 5 ? 0xF800 : 0xA000) : (b == 5 ? 0x2000 : 0x0000);
-    for (int x = 1126; x < 1274; x++)
-        for (int y = y0 + 6; y < y0 + 114; y++) {
-            bool border = y < y0 + 9 || y >= y0 + 111 || x < 1129 || x >= 1271;
-            put(fb, x, y, border ? edge : fill);
-        }
-    /* 3x and 2x: on this 294 ppi panel a 1x letter is under a millimetre */
-    text_centred(fb, 1120, y0 + 24, buttons[b].label, 3, 0xFFFF);
-    text_centred(fb, 1120, y0 + 66, buttons[b].what, 2, down ? 0xFFFF : 0xA514);
+    help_shown = !help_shown;
 }
 
-static void draw_buttons(uint16_t *fb)
+/* Landscape rows y0..y1 of the left band back to the theme's background */
+static void restore_left(uint16_t *fb, int y0, int y1)
 {
-    for (int b = 0; b < 6; b++) draw_button(fb, b, false);
+    for (int r = 0; r < 160; r++)
+        memcpy(&LEFT(fb)[r * 720 + y0], &theme_left[r * 720 + y0], (y1 - y0) * 2);
 }
 
 static void draw_text(uint16_t *fb, const hud_t *h)
 {
-    clear_left(fb, 0, MAP_Y - 2);
-    clear_left(fb, TEXT_Y0, TEXT_Y1);
-    text_centred(fb, 0, 8, h->clock, 3, 0xE71C);
-    text_centred(fb, 0, 212, h->battery, 2, 0xE71C);
-    text_centred(fb, 0, 236, h->power, 1, 0x8410);
-    text_centred(fb, 0, 262, h->sound, 2, h->sound[0] == 'M' ? 0xC800 : 0x07E0);
-    text_centred(fb, 0, 290, h->gyro, 1, 0x8410);
+    uint16_t *band = LEFT(fb);
+    restore_left(fb, 0, TOP_Y1);
+    restore_left(fb, STATS_Y0, STATS_Y1);
+    theme_number(band, 1120, 0, 10, h->clock, 2);
+    theme_text_centred(band, 1120, 0, 236, "BATTERY", 2, -1);
+    if (strncmp(h->battery, "BAT ", 4) == 0) theme_number(band, 1120, 0, 258, h->battery + 4, 2);
+    else theme_text_centred(band, 1120, 0, 266, h->battery, 2, -1);
+    theme_text_centred(band, 1120, 0, 298, h->power, 2, -1);
+    theme_text_centred(band, 1120, 0, 340, "VOLUME", 2, -1);
+    if (h->sound[0] >= '0' && h->sound[0] <= '9') theme_number(band, 1120, 0, 362, h->sound, 2);
+    else theme_text_centred(band, 1120, 0, 370, h->sound, 2, -1);
+    theme_text_centred(band, 1120, 0, 420, h->gyro, 2, -1);
 }
 
-static void draw_map(uint16_t *fb, const hud_t *h)
+static void draw_map(uint16_t *fb, int i, const hud_t *h)
 {
-    for (int x = -2; x < MAP_N + 2; x++) {
-        uint16_t *row = &fb[tab5_hud_index(MAP_X + x, MAP_Y)];     /* one panel row */
-        for (int y = -2; y < MAP_N + 2; y++) {
-            bool frame = x < 0 || y < 0 || x >= MAP_N || y >= MAP_N;
-            row[y] = frame ? map_rgb[M_FRAME] : map_rgb[h->map[x * MAP_N + y]];
+    uint8_t *shown = fb_map[i];
+    const uint8_t *m = h->map;
+    for (int x = 0; x < MAP_W; x++) {
+        uint16_t *row = &fb[tab5_hud_index(MAP_X + x, MAP_Y)];   /* one panel row */
+        const uint8_t *col = &m[x * MAP_H];
+        uint8_t *was = &shown[x * MAP_H];
+        for (int y = 0; y < MAP_H; y++) {
+            if (col[y] != was[y]) {
+                row[y] = theme_pal[col[y]];
+                was[y] = col[y];
+            }
         }
     }
-    if (!h->in_level) text_centred(fb, 0, MAP_Y + MAP_N / 2 - 4, "NO MAP", 1, 0x8410);
 }
-
-static void draw_help_button(uint16_t *fb);
 
 void tab5_hud_blit(uint16_t *fb)
 {
+    if (!theme_ok) return;
     int i = fb == fbs[0] ? 0 : fb == fbs[1] ? 1 : -1;
     if (i < 0) {
-        i = fbs[0] ? 1 : 0;             /* first sight of this buffer: its right band too */
+        /* first sight of this buffer: both bands from the theme */
+        i = fbs[0] ? 1 : 0;
         fbs[i] = fb;
-        draw_buttons(fb);
-        draw_help_button(fb);
-        esp_cache_msync(fb, 720 * 160 * 2, ESP_CACHE_MSYNC_FLAG_DIR_C2M | ESP_CACHE_MSYNC_FLAG_UNALIGNED);
+        fb_map[i] = heap_caps_malloc(MAP_W * MAP_H, MALLOC_CAP_SPIRAM);
+        if (!fb_map[i]) return;
+        memset(fb_map[i], 0xff, MAP_W * MAP_H);     /* nothing drawn yet: all differ */
+        memcpy(fb, theme_right[0], 160 * 720 * 2);
+        memcpy(LEFT(fb), theme_left, 160 * 720 * 2);
+        fb_pressed[i] = 0;
+        fb_text[i][0] = 0;
+        esp_cache_msync(fb, 160 * 720 * 2, ESP_CACHE_MSYNC_FLAG_DIR_C2M | ESP_CACHE_MSYNC_FLAG_UNALIGNED);
+        esp_cache_msync(LEFT(fb), 160 * 720 * 2, ESP_CACHE_MSYNC_FLAG_DIR_C2M | ESP_CACHE_MSYNC_FLAG_UNALIGNED);
     }
+    if (!fb_map[i]) return;
+
     int pressed = pressed_mask;
-    if (pressed != drawn_pressed[i]) {
+    if (pressed != fb_pressed[i]) {
         for (int b = 0; b < 6; b++) {
-            bool down = pressed & buttons[b].mask;
-            bool was = drawn_pressed[i] >= 0 && (drawn_pressed[i] & buttons[b].mask);
-            if (down != was) draw_button(fb, b, down);
+            bool down = pressed & button_mask[b], was = fb_pressed[i] & button_mask[b];
+            if (down == was) continue;
+            /* the button's landscape rows b*120..b*120+119, from the up or down image */
+            for (int r = 0; r < 160; r++)
+                memcpy(&fb[r * 720 + b * 120], &theme_right[down][r * 720 + b * 120], 120 * 2);
         }
-        drawn_pressed[i] = pressed;
-        esp_cache_msync(fb, 720 * 160 * 2, ESP_CACHE_MSYNC_FLAG_DIR_C2M | ESP_CACHE_MSYNC_FLAG_UNALIGNED);
+        fb_pressed[i] = pressed;
+        esp_cache_msync(fb, 160 * 720 * 2, ESP_CACHE_MSYNC_FLAG_DIR_C2M | ESP_CACHE_MSYNC_FLAG_UNALIGNED);
     }
+
     int seq = hud_seq;
     if (seq == fb_seq[i] || !hud[0].map || !hud[1].map) return;
     fb_seq[i] = seq;
     const hud_t *h = &hud[seq & 1];
-    draw_map(fb, h);
-    char now[80];
+    draw_map(fb, i, h);
+    char now[96];
     snprintf(now, sizeof(now), "%s|%s|%s|%s|%s", h->clock, h->battery, h->power, h->sound, h->gyro);
     if (strcmp(now, fb_text[i]) != 0) {
         strcpy(fb_text[i], now);
         draw_text(fb, h);
     }
-    /* the left band is panel rows 1120..1279 */
-    esp_cache_msync(fb + 1120 * 720, 160 * 720 * 2, ESP_CACHE_MSYNC_FLAG_DIR_C2M | ESP_CACHE_MSYNC_FLAG_UNALIGNED);
-}
-
-#define HELP_Y 606              /* the ? KEYS button: landscape rows 606..713 of the left band */
-
-static void draw_help_button(uint16_t *fb)
-{
-    for (int x = 6; x < 154; x++)
-        for (int y = HELP_Y; y < HELP_Y + 108; y++) {
-            bool border = y < HELP_Y + 3 || y >= HELP_Y + 105 || x < 9 || x >= 151;
-            put(fb, x, y, border ? 0x8410 : 0x0000);
-        }
-    text_centred(fb, 0, HELP_Y + 34, "?", 3, 0xFFE0);
-    text_centred(fb, 0, HELP_Y + 68, "KEYS", 2, 0xE71C);
-    esp_cache_msync(fb + 1120 * 720, 160 * 720 * 2, ESP_CACHE_MSYNC_FLAG_DIR_C2M | ESP_CACHE_MSYNC_FLAG_UNALIGNED);
+    esp_cache_msync(LEFT(fb), 160 * 720 * 2, ESP_CACHE_MSYNC_FLAG_DIR_C2M | ESP_CACHE_MSYNC_FLAG_UNALIGNED);
 }
 
 int tab5_hud_touch(int lx, int ly)
 {
-    if (lx >= 1120 && ly >= 0 && ly < 720) return buttons[ly / 120].mask;
+    if (lx >= 1120 && ly >= 0 && ly < 720) return button_mask[ly / 120];
     if (lx < 160 && ly >= HELP_Y && ly < HELP_Y + 108) return TAB5_BTN_HELP;
     return 0;
 }
