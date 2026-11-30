@@ -42,12 +42,17 @@ static const char *TAG = "tab5_imu";
 #define PAD_MAX_TURN    1280    /* angleturn units per tic at full right stick, Doom's fast turn */
 
 /*
- * Which sensor axis is yaw when the tablet is held in landscape, screen towards the player.
- * M5Stack's demo maps the tablet's X axis (along the 720-pixel side, vertical in landscape) to
- * the sensor's +Y; its sign was checked on the board (30/11).
+ * Which sensor axis turns the view, and which way. By default Z, the screen's normal: tilting
+ * the tablet left or right like a steering wheel ("aim by tilting"). The vertical axis (Y),
+ * turning the whole tablet, was the wrong one (seen on the board, 30/11). H cycles through
+ * the six choices, kept in /save/gyro.cfg.
  */
-#define YAW_AXIS        1       /* 0 = x, 1 = y, 2 = z */
-#define YAW_SIGN        (-1.0f)    /* +1 turned the wrong way, seen on the board */
+static const struct { int axis; float sign; const char *name; } axes[] = {
+    {2, -1.0f, "Z"}, {2, +1.0f, "-Z"}, {1, -1.0f, "Y"}, {1, +1.0f, "-Y"}, {0, -1.0f, "X"}, {0, +1.0f, "-X"},
+};
+static int axis_mode;
+#define YAW_AXIS        (axes[axis_mode].axis)
+#define YAW_SIGN        (axes[axis_mode].sign)
 
 static bmi270_handle_t *imu;
 static bool enabled = true;
@@ -69,7 +74,7 @@ static void save_config(void)
 {
     FILE *f = fopen(CONFIG_PATH, "w");
     if (f) {
-        fprintf(f, "%d %d\n", enabled, sensitivity);
+        fprintf(f, "%d %d %d\n", enabled, sensitivity, axis_mode);
         fclose(f);
     }
 }
@@ -77,11 +82,15 @@ static void save_config(void)
 static void load_config(void)
 {
     FILE *f = fopen(CONFIG_PATH, "r");
-    int e, s;
+    int e, s, a;
     if (f) {
-        if (fscanf(f, "%d %d", &e, &s) == 2 && s >= SENS_MIN && s <= SENS_MAX) {
+        int n = fscanf(f, "%d %d %d", &e, &s, &a);
+        if (n >= 2 && s >= SENS_MIN && s <= SENS_MAX) {
             enabled = e != 0;
             sensitivity = s;
+        }
+        if (n == 3 && a >= 0 && a < (int)(sizeof(axes) / sizeof(axes[0]))) {
+            axis_mode = a;
         }
         fclose(f);
     }
@@ -209,6 +218,17 @@ const char *tab5_imu_toggle(void)
     return msg;
 }
 
+const char *tab5_imu_next_axis(void)
+{
+    static char msg[40];
+    axis_mode = (axis_mode + 1) % (int)(sizeof(axes) / sizeof(axes[0]));
+    carry = 0;
+    save_config();
+    snprintf(msg, sizeof(msg), "GYRO AXIS %s", axes[axis_mode].name);
+    ESP_LOGI(TAG, "%s", msg);
+    return msg;
+}
+
 const char *tab5_imu_sensitivity(int step)
 {
     static char msg[40];
@@ -268,7 +288,7 @@ const char *tab5_imu_status(void)
     static char s[24];
     if (!imu) return "NO GYRO";
     if (!enabled) return "GYRO OFF";
-    snprintf(s, sizeof(s), "GYRO %d.%d", sensitivity / 10, sensitivity % 10);
+    snprintf(s, sizeof(s), "GYRO %d.%d %s", sensitivity / 10, sensitivity % 10, axes[axis_mode].name);
     return s;
 }
 

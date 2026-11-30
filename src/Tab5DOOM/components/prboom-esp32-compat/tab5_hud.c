@@ -66,7 +66,7 @@ typedef struct {
     char battery[12];
     char power[16];
     char sound[12];
-    char gyro[12];
+    char gyro[16];
     bool in_level;
 } hud_t;
 

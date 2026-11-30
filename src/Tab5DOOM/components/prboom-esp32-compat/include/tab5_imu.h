@@ -10,6 +10,8 @@ int tab5_aim_turn(void);
 /* Settings, from the keyboard; each returns the message to show. */
 const char *tab5_imu_toggle(void);
 const char *tab5_imu_sensitivity(int step);
+/* The next of the six axis and direction choices (H). */
+const char *tab5_imu_next_axis(void);
 
 #include <stdbool.h>
 /* Whether the tablet lies face down (for half a second). Polled once per tic. */
