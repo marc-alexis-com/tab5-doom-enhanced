@@ -1,6 +1,9 @@
-# Codex/local build artifacts
-.codex_build/
-.codex_tmp/
+# ESP-IDF build outputs
+build/
+managed_components/
+sdkconfig.old
+.cache/
 
-# A stray copy; the real file is in prboom-esp32-compat/
-src/Tab5DOOM/main/prboom-support.wad
+# WADs are never part of this repository: bring your own
+*.wad
+!src/Tab5DOOM/components/prboom-esp32-compat/prboom-support.wad
