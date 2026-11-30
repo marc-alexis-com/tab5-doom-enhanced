@@ -42,15 +42,14 @@ static const char *TAG = "tab5_imu";
 #define PAD_MAX_TURN    1280    /* angleturn units per tic at full right stick, Doom's fast turn */
 
 /*
- * Which sensor axis turns the view, and which way. By default Z, the screen's normal: tilting
- * the tablet left or right like a steering wheel ("aim by tilting"). The vertical axis (Y),
- * turning the whole tablet, was the wrong one (seen on the board, 30/11). H cycles through
- * the six choices, kept in /save/gyro.cfg.
+ * Which sensor axis turns the view, and which way: -X by default, the one chosen on the board
+ * (30/11) after trying Y (turning the whole tablet) and Z (tilting it like a steering wheel).
+ * H cycles through the six choices, kept in /save/gyro.cfg.
  */
 static const struct { int axis; float sign; const char *name; } axes[] = {
     {2, -1.0f, "Z"}, {2, +1.0f, "-Z"}, {1, -1.0f, "Y"}, {1, +1.0f, "-Y"}, {0, -1.0f, "X"}, {0, +1.0f, "-X"},
 };
-static int axis_mode;
+static int axis_mode = 5;      /* -X: tilting towards or away, chosen on the board (30/11) */
 #define YAW_AXIS        (axes[axis_mode].axis)
 #define YAW_SIGN        (axes[axis_mode].sign)
 

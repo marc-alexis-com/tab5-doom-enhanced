@@ -367,6 +367,9 @@ static int tab5KeyboardHidToMask(uint8_t modifier, uint8_t keycode)
 	case 0x0b: /* H */
 		mask |= TAB5_BTN_GYRO_AXIS;
 		break;
+	case 0x0e: /* K */
+		mask |= TAB5_BTN_HELP;
+		break;
 	case 0x2f: /* [ */
 		mask |= TAB5_BTN_SENS_DOWN;
 		break;
@@ -741,6 +744,7 @@ void gamepadPoll(void)
 	const char *msg = NULL;
 	if (pressed & TAB5_BTN_GYRO) msg = tab5_imu_toggle();
 	if (pressed & TAB5_BTN_GYRO_AXIS) msg = tab5_imu_next_axis();
+	if (pressed & TAB5_BTN_HELP) tab5_hud_toggle_help();
 	if (pressed & TAB5_BTN_SENS_DOWN) msg = tab5_imu_sensitivity(-1);
 	if (pressed & TAB5_BTN_SENS_UP) msg = tab5_imu_sensitivity(+1);
 	if (pressed & TAB5_BTN_VOL_DOWN) msg = tab5_sound_volume_step(-1);

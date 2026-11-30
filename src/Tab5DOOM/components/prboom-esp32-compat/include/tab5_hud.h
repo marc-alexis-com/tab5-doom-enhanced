@@ -20,6 +20,9 @@ void tab5_hud_frame(uint8_t *screen);
  * (portrait 720x1280 RGB565) up to date and writes them back from the cache. */
 void tab5_hud_blit(uint16_t *fb);
 
+/* Show or hide the list of every control, over the game (K, or the ? KEYS button). */
+void tab5_hud_toggle_help(void);
+
 /* The touch button under a landscape point (1280x720), as a TAB5_BTN_* mask; 0 elsewhere. */
 int tab5_hud_touch(int lx, int ly);
 

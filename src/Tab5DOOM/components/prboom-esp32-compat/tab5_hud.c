@@ -77,6 +77,7 @@ static char fb_text[2][80];             /* the text each frame buffer shows */
 static uint16_t *fbs[2];
 
 static i2c_master_dev_handle_t rtc, ina;
+static volatile bool help_shown;
 
 /* ------------------------------------------------------------------ clock, battery */
 
@@ -278,6 +279,7 @@ static void death_selfie(uint8_t *screen)
 #ifdef TAB5_SCREENSHOT
     int64_t t = esp_timer_get_time() / 1000000;
     if (t >= 13 && t < 40) dead = true;     /* test build: show it without dying */
+    help_shown = t >= 40 && t < 70;         /* and the help screen after it */
 #endif
     if (!dead) {
         requested = false;
@@ -298,6 +300,61 @@ static void death_selfie(uint8_t *screen)
     selfie_text(screen, 160 - 4 * 16, y0 + SELFIE_H + 8, "YOU DIED", 176);
 }
 
+/* ------------------------------------------------------------------ the help screen */
+
+void tab5_hud_toggle_help(void)
+{
+    help_shown = !help_shown;
+}
+
+/* Every control, over the view (palette indices: 4 white, 176 red, 231 yellow, 0 black). */
+static void draw_help(uint8_t *screen)
+{
+    static const char *const lines[] = {
+        "#KEYBOARD",
+        "E A S D, arrows  move, turn",
+        "Ctrl, F, Enter   fire",
+        "Space            open, use",
+        "Aa (Shift)       run",
+        "Alt + A / D      strafe",
+        "1 - 9, 0         weapons",
+        "Tab   map        Esc   menu",
+        "P     pause      + -   volume",
+        "G gyro on/off  [ ] sensitivity",
+        "H gyro axis    K this help",
+        "#TOUCH (landscape)",
+        "top strip  ESC MAP PAUSE WPN",
+        "left half  move, turn",
+        "right half run, strafe, use",
+        "right band ESC MAP WPN USE RUN FIRE",
+        "#TABLET",
+        "tilt         aim (gyro)",
+        "face down    pause, silence",
+        "#USB PAD",
+        "stick, hat   move   1 fire  2 use",
+        "3 weapon  4/R1 run  L1 strafe",
+        "select map  start menu",
+    };
+    const int n = sizeof(lines) / sizeof(lines[0]);
+    /* above row 200: the status bar is not redrawn every frame, it would keep the box */
+    const int x0 = 12, y0 = 2, w = 296, hgt = n * 8 + 6;
+    for (int y = y0; y < y0 + hgt && y < 240; y++)
+        for (int x = x0; x < x0 + w; x++)
+            screen[y * 320 + x] = (x == x0 || x == x0 + w - 1 || y == y0 || y == y0 + hgt - 1) ? 176 : 0;
+    for (int i = 0; i < n; i++) {
+        const char *s = lines[i];
+        uint8_t col = 4;
+        if (*s == '#') { s++; col = 176; }
+        int x = x0 + 6, y = y0 + 3 + i * 8;
+        for (; *s && x + 8 <= x0 + w; s++, x += 8) {
+            const unsigned char *g = font8x8_basic[(unsigned char)*s & 0x7f];
+            for (int r = 0; r < 8; r++)
+                for (int k = 0; k < 8; k++)
+                    if (g[r] & (1 << k)) screen[(y + r) * 320 + x + k] = col;
+        }
+    }
+}
+
 /* ------------------------------------------------------------------ engine side */
 
 void tab5_hud_frame(uint8_t *screen)
@@ -306,6 +363,7 @@ void tab5_hud_frame(uint8_t *screen)
     int64_t now = esp_timer_get_time();
 
     death_selfie(screen);
+    if (help_shown) draw_help(screen);
     if (now < next_map || !hud[0].map || !hud[1].map) return;
     next_map = now + 100000;
 
@@ -426,6 +484,8 @@ static void draw_map(uint16_t *fb, const hud_t *h)
     if (!h->in_level) text_centred(fb, 0, MAP_Y + MAP_N / 2 - 4, "NO MAP", 1, 0x8410);
 }
 
+static void draw_help_button(uint16_t *fb);
+
 void tab5_hud_blit(uint16_t *fb)
 {
     int i = fb == fbs[0] ? 0 : fb == fbs[1] ? 1 : -1;
@@ -433,6 +493,7 @@ void tab5_hud_blit(uint16_t *fb)
         i = fbs[0] ? 1 : 0;             /* first sight of this buffer: its right band too */
         fbs[i] = fb;
         draw_buttons(fb);
+        draw_help_button(fb);
         esp_cache_msync(fb, 720 * 160 * 2, ESP_CACHE_MSYNC_FLAG_DIR_C2M | ESP_CACHE_MSYNC_FLAG_UNALIGNED);
     }
     int seq = hud_seq;
@@ -450,9 +511,24 @@ void tab5_hud_blit(uint16_t *fb)
     esp_cache_msync(fb + 1120 * 720, 160 * 720 * 2, ESP_CACHE_MSYNC_FLAG_DIR_C2M | ESP_CACHE_MSYNC_FLAG_UNALIGNED);
 }
 
+#define HELP_Y 606              /* the ? KEYS button: landscape rows 606..713 of the left band */
+
+static void draw_help_button(uint16_t *fb)
+{
+    for (int x = 6; x < 154; x++)
+        for (int y = HELP_Y; y < HELP_Y + 108; y++) {
+            bool border = y < HELP_Y + 3 || y >= HELP_Y + 105 || x < 9 || x >= 151;
+            put(fb, x, y, border ? 0x8410 : 0x0000);
+        }
+    text_centred(fb, 0, HELP_Y + 34, "?", 3, 0xFFE0);
+    text_centred(fb, 0, HELP_Y + 68, "KEYS", 2, 0xE71C);
+    esp_cache_msync(fb + 1120 * 720, 160 * 720 * 2, ESP_CACHE_MSYNC_FLAG_DIR_C2M | ESP_CACHE_MSYNC_FLAG_UNALIGNED);
+}
+
 int tab5_hud_touch(int lx, int ly)
 {
     if (lx >= 1120 && ly >= 0 && ly < 720) return buttons[ly / 120].mask;
+    if (lx < 160 && ly >= HELP_Y && ly < HELP_Y + 108) return TAB5_BTN_HELP;
     return 0;
 }
 
