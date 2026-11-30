@@ -42,7 +42,11 @@ static const char *TAG = "tab5_cam";
 #define CAM_H           720
 #define NBUF            2
 #define FACE_PERIOD_MS  150
-#define CELL            14      /* camera pixels per face pixel: a 490x518 crop, centred */
+/* The face comes from the left half of the picture as shown (where the player's face is when
+ * holding the tablet, seen on the board): a 630x666 crop centred on that half. */
+#define CELL            18      /* camera pixels per face pixel */
+#define FACE_CX         320     /* crop centre, in the frame as shown (1280x720) */
+#define FACE_CY         360
 #define STEP            3       /* samples every STEP pixels inside a cell */
 #define CAM_ROTATION    0       /* 0, 90, 180 or 270: the frame turned to the landscape tablet (90 was a quarter turn too far left, seen on the board) */
 #define CAM_MIRROR      1       /* a front camera: mirror, like a mirror */
@@ -82,15 +86,20 @@ static void build_lut(void)
     ESP_LOGI(TAG, "palette table built in %lld ms", (esp_timer_get_time() - t0) / 1000);
 }
 
-/* Pixel (u, v) of a w x h picture of the landscape tablet, cells of `cell` camera pixels, crop
- * centred -> top-left of its cell in the camera frame. */
-static void cell_origin(int u, int v, int w, int h, int cell, int *x, int *y)
+/* Pixel (u, v) of a w x h picture of the landscape tablet, cells of `cell` camera pixels,
+ * centred on (cx, cy) of the frame as it is shown (turned and mirrored, 1280x720 at rotation 0)
+ * -> top-left of its cell in the camera frame. */
+static void cell_origin(int u, int v, int w, int h, int cell, int cx, int cy, int *x, int *y)
 {
-    if (CAM_MIRROR) u = w - 1 - u;
     int tw = (CAM_ROTATION % 180) ? CAM_H : CAM_W;
     int th = (CAM_ROTATION % 180) ? CAM_W : CAM_H;
-    int tu = (tw - w * cell) / 2 + u * cell;
-    int tv = (th - h * cell) / 2 + v * cell;
+    int du = cx - w * cell / 2 + u * cell;          /* in the frame as shown */
+    int tv = cy - h * cell / 2 + v * cell;
+    int tu = CAM_MIRROR ? tw - cell - du : du;      /* in the turned frame */
+    if (tu < 0) tu = 0;
+    if (tu > tw - cell) tu = tw - cell;
+    if (tv < 0) tv = 0;
+    if (tv > th - cell) tv = th - cell;
     switch (CAM_ROTATION) {
     case 90:  *x = tv;                  *y = CAM_H - cell - tu; break;
     case 180: *x = CAM_W - cell - tu;   *y = CAM_H - cell - tv; break;
@@ -102,13 +111,13 @@ static void cell_origin(int u, int v, int w, int h, int cell, int *x, int *y)
 /* The centre of the frame as a w x h picture in Doom's palette, contrast stretched. rgb is
  * w * h * 3 words of scratch; grey (optional) gets the luminance before stretching. */
 static void make_picture(const uint16_t *frame, uint8_t *out, int w, int h, int cell, int step,
-                         uint16_t (*rgb)[3], uint8_t *grey)
+                         int cx, int cy, uint16_t (*rgb)[3], uint8_t *grey)
 {
     int lo = 255, hi = 0;
     for (int v = 0; v < h; v++) {
         for (int u = 0; u < w; u++) {
             int x0, y0;
-            cell_origin(u, v, w, h, cell, &x0, &y0);
+            cell_origin(u, v, w, h, cell, cx, cy, &x0, &y0);
             int r = 0, g = 0, b = 0, n = 0;
             for (int y = y0; y < y0 + cell; y += step) {
                 const uint16_t *row = frame + y * CAM_W;
@@ -259,7 +268,7 @@ static void cam_task(void *arg)
             bool show_ascii = ascii_logged < 2 && now > (ascii_logged ? 20 : 10) * 1000000LL;
             static uint16_t face_rgb[FACE_W * FACE_H][3];
             make_picture((const uint16_t *)buf[b.index], face[back], FACE_W, FACE_H, CELL, STEP,
-                         face_rgb, show_ascii ? grey : NULL);
+                         FACE_CX, FACE_CY, face_rgb, show_ascii ? grey : NULL);
             face_front = back;
             faces++;
             face_us += esp_timer_get_time() - now;
@@ -271,7 +280,7 @@ static void cam_task(void *arg)
         if (lut && selfie_wanted && selfie) {
             /* 160x120 from a 640x480 crop, every pixel of each 4x4 cell */
             make_picture((const uint16_t *)buf[b.index], selfie, SELFIE_W, SELFIE_H, 4, 2,
-                         selfie_rgb, NULL);
+                         CAM_W / 2, CAM_H / 2, selfie_rgb, NULL);
             selfie_wanted = false;
             selfie_ready = true;
             ESP_LOGI(TAG, "death selfie taken");
