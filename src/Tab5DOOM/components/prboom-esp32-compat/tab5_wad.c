@@ -77,7 +77,6 @@ static loaded_t loaded[MAX_ENTRIES];
 static int n_loaded;
 
 static char iwad_name[64] = FLASH_IWAD;
-static bool iwad_from_card;
 static const char *argv_buf[4 + MAX_ENTRIES];
 static int argc_buf;
 
@@ -468,7 +467,6 @@ static void selftest_from_flash(void)
     l->data = buf;
     l->size = part->size;
     strlcpy(iwad_name, l->name, sizeof(iwad_name));
-    iwad_from_card = true;
     ESP_LOGW(TAG, "selftest: flash WAD served from PSRAM as %s, with prboom.wad", iwad_name);
 }
 #endif
@@ -512,7 +510,7 @@ void tab5_wad_choose(void)
         entry_t *f = &entries[iwads];
         memset(f, 0, sizeof(*f));
         snprintf(f->name, sizeof(f->name), FLASH_IWAD);
-        snprintf(f->label, sizeof(f->label), "Doom shareware (flash)");
+        snprintf(f->label, sizeof(f->label), "WAD in flash");
         f->iwad = true;
         n_entries++;
     }
@@ -546,7 +544,6 @@ void tab5_wad_choose(void)
     } else {
         if (iwad->on_card) {
             snprintf(iwad_name, sizeof(iwad_name), "%s", iwad->name);
-            iwad_from_card = true;
         }
         int pwads = 0;
         for (int i = 0; i < n_loaded; i++) {
@@ -566,11 +563,6 @@ void tab5_wad_choose(void)
 const char *tab5_wad_iwad(void)
 {
     return iwad_name;
-}
-
-bool tab5_wad_needs_support(void)
-{
-    return iwad_from_card;
 }
 
 int tab5_wad_argv(const char ***argv)

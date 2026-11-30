@@ -211,7 +211,7 @@ int main(int argc, char const * const *argv)
       fprintf(stderr, "Revoked uid %d\n",stored_euid);
 #endif
 	doom1waddata=malloc(4*1024*1024);
-	f=open("../../../doom1-cut.wad", O_RDONLY);
+	f=open("DOOM1.WAD", O_RDONLY);
 	if (f<=0) {
 		printf("Cant open wad\n");
 		exit(1);

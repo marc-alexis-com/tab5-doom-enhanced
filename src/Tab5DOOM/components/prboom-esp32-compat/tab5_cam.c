@@ -43,12 +43,12 @@ static const char *TAG = "tab5_cam";
 #define NBUF            2
 #define FACE_PERIOD_MS  150
 /* The face comes from the left half of the picture as shown (where the player's face is when
- * holding the tablet, seen on the board): a 630x666 crop centred on that half. */
+ * holding the tablet): a 630x666 crop centred on that half. */
 #define CELL            18      /* camera pixels per face pixel */
 #define FACE_CX         320     /* crop centre, in the frame as shown (1280x720) */
 #define FACE_CY         360
 #define STEP            3       /* samples every STEP pixels inside a cell */
-#define CAM_ROTATION    0       /* 0, 90, 180 or 270: the frame turned to the landscape tablet (90 was a quarter turn too far left, seen on the board) */
+#define CAM_ROTATION    0       /* 0, 90, 180 or 270: the frame turned to the landscape tablet */
 #define CAM_MIRROR      1       /* a front camera: mirror, like a mirror */
 
 static uint8_t *lut;                    /* RGB555 -> palette index, 32 KB in PSRAM */

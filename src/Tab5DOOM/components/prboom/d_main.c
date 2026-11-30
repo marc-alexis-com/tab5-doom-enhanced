@@ -88,7 +88,6 @@
 #include <stdbool.h>
 /* tab5_wad.c, in prboom-esp32-compat (that component depends on this one, not the reverse) */
 const char *tab5_wad_iwad(void);
-bool tab5_wad_needs_support(void);
 #endif
 
 void GetFirstMap(int *ep, int *map); // Ty 08/29/98 - add "-warp x" functionality
@@ -871,9 +870,8 @@ static void IdentifyVersion (void)
       lprintf(LO_WARN,"Unknown Game Version, may not work\n");
     D_AddFile(iwad,source_iwad);
 #if CONFIG_HW_M5STACK_TAB5
-    /* prboom.wad's lumps are merged into the flash WAD, not into an IWAD from the card. */
-    if (tab5_wad_needs_support())
-      D_AddFile("prboom.wad",source_pre);
+    /* PrBoom's own lumps (prboom.wad), built into the firmware: no IWAD has them. */
+    D_AddFile("prboom.wad",source_pre);
 #endif
     free(iwad);
   }

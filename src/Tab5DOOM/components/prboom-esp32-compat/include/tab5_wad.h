@@ -16,10 +16,6 @@ void tab5_wad_choose(void);
 /* Name of the IWAD to start ("DOOM1.WAD" for the flash partition). */
 const char *tab5_wad_iwad(void);
 
-/* Whether PrBoom's support lumps (prboom.wad, built into the firmware) must be added: the flash
- * WAD already holds them, an IWAD from the card does not. */
-bool tab5_wad_needs_support(void);
-
 /* Command line for doom_main(): "doom", then -file and the chosen PWADs. */
 int tab5_wad_argv(const char ***argv);
 
