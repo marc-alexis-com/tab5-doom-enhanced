@@ -23,7 +23,7 @@ enum {
 	TAB5_BTN_WEAPON      = 1 << 11,
 };
 
-/* Keys held on the Tab5 Keyboard, as TAB5_BTN_* bits. Same task as gamepadPoll() only. */
+/* Keys held on the Tab5 Keyboard and the USB pad, as TAB5_BTN_* bits. Same task as gamepadPoll() only. */
 int gamepadKeyboardMask(void);
 /* Where the screen is touched, in Doom's 320x240 frame; false when untouched or outside it. */
 bool gamepadTouchDoom(int *x, int *y);

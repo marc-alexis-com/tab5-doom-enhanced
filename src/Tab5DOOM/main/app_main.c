@@ -26,6 +26,7 @@
 #include "tab5_storage.h"
 #include "tab5_sound.h"
 #include "tab5_wad.h"
+#include "tab5_usbpad.h"
 
 
 extern void jsInit();
@@ -59,5 +60,6 @@ void app_main()
 	spi_lcd_init();
 	jsInit();
 	tab5_sound_hw_init();
+	tab5_usbpad_init();
 	xTaskCreatePinnedToCore(&doomEngineTask, "doomEngine", 22480, NULL, 5, NULL, 0);
 }

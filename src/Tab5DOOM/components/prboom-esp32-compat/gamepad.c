@@ -37,6 +37,7 @@
 #include "spi_lcd.h"
 #include "tab5_helpers.h"
 #include "tab5_storage.h"
+#include "tab5_usbpad.h"
 #else
 #include "psxcontroller.h"
 #include "freertos/FreeRTOS.h"
@@ -575,7 +576,7 @@ bool gamepadTouchDoom(int *x, int *y)
 
 int gamepadKeyboardMask(void)
 {
-	return tab5ReadKeyboardMask();
+	return tab5ReadKeyboardMask() | tab5_usbpad_mask();
 }
 
 static int tab5ReadTouchMask(void)
@@ -681,7 +682,7 @@ void gamepadPoll(void)
 	static int oldPollJsVal=
 #if CONFIG_HW_M5STACK_TAB5
 		0;
-	int newJoyVal=tab5ReadTouchMask() | tab5ReadKeyboardMask();
+	int newJoyVal=tab5ReadTouchMask() | tab5ReadKeyboardMask() | tab5_usbpad_mask();
 #else
 		0xffff;
 	int newJoyVal=joyVal;

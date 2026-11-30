@@ -9,7 +9,9 @@ idf_component_register(
         "psxcontroller.c"
         "spi_lcd.c"
         "tab5_storage.c"
+        "tab5_usbpad.c"
         "tab5_wad.c"
+        "lx_hid_parse.c"
     INCLUDE_DIRS "include"
     EMBED_FILES "prboom-support.wad"
     REQUIRES prboom esp_driver_gpio esp_driver_i2c esp_driver_spi freertos spi_flash esp_partition
@@ -18,7 +20,7 @@ idf_component_register(
 
 if(CONFIG_HW_M5STACK_TAB5)
     idf_component_optional_requires(PUBLIC m5stack_tab5)
-    idf_component_optional_requires(PRIVATE esp_driver_ppa esp_timer esp_mm esp_lcd)
+    idf_component_optional_requires(PRIVATE esp_driver_ppa esp_timer esp_mm esp_lcd espressif__usb espressif__usb_host_hid)
 endif()
 
 # Silent build: everything is mixed and metered in the log, but only zeros reach the codec.
