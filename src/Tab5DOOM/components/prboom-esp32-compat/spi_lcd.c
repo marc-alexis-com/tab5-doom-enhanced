@@ -19,6 +19,8 @@
 /*
  * Tab5 display: Doom's 320x240 8-bit frame goes straight into the panel's own frame buffers.
  *
+ *   0. the engine copies its 8-bit frame and palette into a staging buffer and goes on with
+ *      the next frame; everything below runs in the display task, on core 1;
  *   1. palette: the CPU turns the 8-bit frame into a 320x240 RGB565 frame;
  *   2. PPA: scales it 3x and rotates it 90 degrees into the hidden DPI frame buffer
  *      (720x1280 portrait, image at rows 160..1119);
@@ -80,6 +82,13 @@ static bool use_ppa;
 static SemaphoreHandle_t refresh_sem;
 static bool flip_pending;           /* a flip happened and its refresh has not ended yet */
 
+/* Hand-over from the engine (core 0) to the display task (core 1) */
+static uint8_t *stage;              /* copy of Doom's 320x240 8-bit frame */
+static uint16_t stage_pal[256];     /* and of the palette it was drawn with */
+static SemaphoreHandle_t stage_free;
+static SemaphoreHandle_t stage_ready;
+static volatile uint32_t engine_wait_us, engine_wait_max_us, engine_copy_us;
+
 /* Counters over 5 s windows */
 static int64_t window_start_us;
 static int64_t last_send_us;
@@ -117,17 +126,20 @@ static void log_stats(int64_t now)
     ESP_LOGI(TAG,
              "frames=%" PRIu32 " fps=%" PRIu32 ".%02" PRIu32 " frame=%" PRIu32 "/%" PRIu32
              "us palette=%" PRIu32 "us %s=%" PRIu32 "/%" PRIu32 "us vsync_wait=%" PRIu32 "/%" PRIu32
-             "us cpu_frames=%" PRIu32 " ppa_fail=%" PRIu32 " flip_timeout=%" PRIu32 " free_int=%u",
+             "us engine_wait=%" PRIu32 "/%" PRIu32 "us copy=%" PRIu32 "us"
+             " cpu_frames=%" PRIu32 " ppa_fail=%" PRIu32 " flip_timeout=%" PRIu32 " free_int=%u",
              frames, fps_x100 / 100, fps_x100 % 100,
              (uint32_t)(gap_us / n), gap_max_us,
              (uint32_t)(pal_us / n),
              use_ppa ? "ppa" : "cpu_scale", (uint32_t)(scale_us / n), scale_max_us,
              (uint32_t)(wait_us / n), wait_max_us,
+             engine_wait_us / n, engine_wait_max_us, engine_copy_us / n,
              cpu_frames, ppa_failures, flip_timeouts,
              (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
     frames = cpu_frames = ppa_failures = flip_timeouts = 0;
     pal_us = scale_us = wait_us = gap_us = 0;
     scale_max_us = wait_max_us = gap_max_us = 0;
+    engine_wait_us = engine_wait_max_us = engine_copy_us = 0;
     window_start_us = now;
 }
 
@@ -174,65 +186,100 @@ bool spi_lcd_frame_due(void)
     return true;
 }
 
-/* spi_lcd_send() is synchronous: nothing to wait for. */
+/* The engine may draw its next frame at once: spi_lcd_send() works on a copy. */
 void spi_lcd_wait_finish(void)
 {
 }
 
+/* Engine side: hand the frame over and return. Blocks only while the display task has not
+ * yet taken the previous frame out of the staging buffer. */
 void spi_lcd_send(const uint8_t *scr)
 {
     if (!panel) {
         return;
     }
-
     int64_t t0 = esp_timer_get_time();
-    if (last_send_us) {
-        uint32_t gap = (uint32_t)(t0 - last_send_us);
-        gap_us += gap;
-        if (gap > gap_max_us) gap_max_us = gap;
-    }
-    last_send_us = t0;
-
-    /* 1. palette, two pixels per 32-bit store */
-    uint32_t *out = (uint32_t *)native_fb;
-    for (size_t i = 0; i < DOOM_W * DOOM_H; i += 2) {
-        *out++ = lcdpal[scr[i]] | ((uint32_t)lcdpal[scr[i + 1]] << 16);
-    }
+    xSemaphoreTake(stage_free, portMAX_DELAY);
     int64_t t1 = esp_timer_get_time();
+    memcpy(stage, scr, DOOM_W * DOOM_H);
+    memcpy(stage_pal, lcdpal, sizeof(stage_pal));
+    xSemaphoreGive(stage_ready);
 
-    /* The hidden buffer may still be on screen until the refresh after the last flip ends. */
-    if (flip_pending) {
-        if (xSemaphoreTake(refresh_sem, pdMS_TO_TICKS(FLIP_TIMEOUT_MS)) != pdTRUE) {
-            flip_timeouts++;
+    uint32_t wait = (uint32_t)(t1 - t0);
+    engine_wait_us += wait;
+    if (wait > engine_wait_max_us) engine_wait_max_us = wait;
+    engine_copy_us += (uint32_t)(esp_timer_get_time() - t1);
+}
+
+static void display_task(void *arg)
+{
+    (void)arg;
+    for (;;) {
+        xSemaphoreTake(stage_ready, portMAX_DELAY);
+
+        int64_t t0 = esp_timer_get_time();
+        if (last_send_us) {
+            uint32_t gap = (uint32_t)(t0 - last_send_us);
+            gap_us += gap;
+            if (gap > gap_max_us) gap_max_us = gap;
         }
-        flip_pending = false;
+        last_send_us = t0;
+
+        /* 1. palette, two pixels per 32-bit store; then the engine may refill the stage */
+        uint32_t *out = (uint32_t *)native_fb;
+        for (size_t i = 0; i < DOOM_W * DOOM_H; i += 2) {
+            *out++ = stage_pal[stage[i]] | ((uint32_t)stage_pal[stage[i + 1]] << 16);
+        }
+        bool stage_given = false;
+        if (use_ppa) {
+            xSemaphoreGive(stage_free);
+            stage_given = true;
+        }
+        int64_t t1 = esp_timer_get_time();
+
+        /* The hidden buffer may still be on screen until the refresh after the last flip ends. */
+        if (flip_pending) {
+            if (xSemaphoreTake(refresh_sem, pdMS_TO_TICKS(FLIP_TIMEOUT_MS)) != pdTRUE) {
+                flip_timeouts++;
+            }
+            flip_pending = false;
+        }
+        int64_t t2 = esp_timer_get_time();
+
+        /* 2. scale and rotate into the hidden buffer */
+        uint16_t *dst = fb[back];
+        if (use_ppa) {
+            if (!scale_ppa(dst)) {
+                /* scale_ppa() switched to the CPU for the next frames. This one is lost: the
+                 * engine may already be refilling the stage, so it cannot be redrawn from it. */
+                continue;
+            }
+        } else {
+            /* Same picture by the CPU: 720x960, rows of 720 = the panel's stride. */
+            tab5_scale_rgb565(stage, stage_pal, dst + IMAGE_Y * PANEL_W);
+            cpu_frames++;
+        }
+        if (!stage_given) {
+            xSemaphoreGive(stage_free);
+        }
+        int64_t t3 = esp_timer_get_time();
+
+        /* 3. flip: the driver writes the cache back and scans this buffer from the next refresh */
+        esp_lcd_panel_draw_bitmap(panel, 0, IMAGE_Y, PANEL_W, IMAGE_Y + IMAGE_H, dst + IMAGE_Y * PANEL_W);
+        xSemaphoreTake(refresh_sem, 0);     /* forget refreshes that ended before the flip */
+        flip_pending = true;
+        back ^= 1;
+
+        frames++;
+        pal_us += (uint32_t)(t1 - t0);
+        uint32_t wait = (uint32_t)(t2 - t1);
+        wait_us += wait;
+        if (wait > wait_max_us) wait_max_us = wait;
+        uint32_t scale = (uint32_t)(t3 - t2);
+        scale_us += scale;
+        if (scale > scale_max_us) scale_max_us = scale;
+        log_stats(esp_timer_get_time());
     }
-    int64_t t2 = esp_timer_get_time();
-
-    /* 2. scale and rotate into the hidden buffer */
-    uint16_t *dst = fb[back];
-    if (!use_ppa || !scale_ppa(dst)) {
-        /* Same picture by the CPU: 720x960, rows of 720 = the panel's stride. */
-        tab5_scale_rgb565(scr, lcdpal, dst + IMAGE_Y * PANEL_W);
-        cpu_frames++;
-    }
-    int64_t t3 = esp_timer_get_time();
-
-    /* 3. flip: the driver writes the cache back and scans this buffer from the next refresh */
-    esp_lcd_panel_draw_bitmap(panel, 0, IMAGE_Y, PANEL_W, IMAGE_Y + IMAGE_H, dst + IMAGE_Y * PANEL_W);
-    xSemaphoreTake(refresh_sem, 0);     /* forget refreshes that ended before the flip */
-    flip_pending = true;
-    back ^= 1;
-
-    frames++;
-    pal_us += (uint32_t)(t1 - t0);
-    uint32_t wait = (uint32_t)(t2 - t1);
-    wait_us += wait;
-    if (wait > wait_max_us) wait_max_us = wait;
-    uint32_t scale = (uint32_t)(t3 - t2);
-    scale_us += scale;
-    if (scale > scale_max_us) scale_max_us = scale;
-    log_stats(esp_timer_get_time());
 }
 
 void spi_lcd_init(void)
@@ -279,6 +326,11 @@ void spi_lcd_init(void)
                        ? CONFIG_CACHE_L2_CACHE_LINE_SIZE : CONFIG_CACHE_L1_CACHE_LINE_SIZE;
     native_fb = heap_caps_aligned_calloc(align, 1, NATIVE_SIZE, MALLOC_CAP_SPIRAM | MALLOC_CAP_DMA);
     assert(native_fb);
+    stage = heap_caps_malloc(DOOM_W * DOOM_H, MALLOC_CAP_SPIRAM);
+    stage_free = xSemaphoreCreateBinary();
+    stage_ready = xSemaphoreCreateBinary();
+    assert(stage && stage_free && stage_ready);
+    xSemaphoreGive(stage_free);
 
 #if CONFIG_HW_TAB5_PPA_ENA
     const ppa_client_config_t ppa_config = {
@@ -293,6 +345,13 @@ void spi_lcd_init(void)
         ESP_LOGW(TAG, "PPA client registration failed (%s): CPU scaling", esp_err_to_name(err));
     }
 #endif
+
+    /* Core 1, below the sound task (6): a late frame is better than a gap in the sound. */
+    if (xTaskCreatePinnedToCore(display_task, "display", 4096, NULL, 4, NULL, 1) != pdPASS) {
+        ESP_LOGE(TAG, "could not start the display task");
+        panel = NULL;
+        return;
+    }
 
     window_start_us = esp_timer_get_time();
     ESP_LOGI(TAG, "Tab5 display ready: Doom %dx%d -> %dx%d at row %d, two DPI buffers flipped at "
