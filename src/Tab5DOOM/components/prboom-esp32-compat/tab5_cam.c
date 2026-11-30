@@ -279,8 +279,9 @@ static void cam_task(void *arg)
         }
         if (lut && selfie_wanted && selfie) {
             /* 160x120 from a 640x480 crop, every pixel of each 4x4 cell */
+            /* centred like the face (the left half), where the player is: 640x480 fills it */
             make_picture((const uint16_t *)buf[b.index], selfie, SELFIE_W, SELFIE_H, 4, 2,
-                         CAM_W / 2, CAM_H / 2, selfie_rgb, NULL);
+                         FACE_CX, FACE_CY, selfie_rgb, NULL);
             selfie_wanted = false;
             selfie_ready = true;
             ESP_LOGI(TAG, "death selfie taken");
