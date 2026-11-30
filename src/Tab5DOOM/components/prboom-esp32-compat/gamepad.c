@@ -38,6 +38,8 @@
 #include "tab5_helpers.h"
 #include "tab5_storage.h"
 #include "tab5_usbpad.h"
+#include "tab5_imu.h"
+#include "doomstat.h"
 #else
 #include "psxcontroller.h"
 #include "freertos/FreeRTOS.h"
@@ -356,6 +358,15 @@ static int tab5KeyboardHidToMask(uint8_t modifier, uint8_t keycode)
 		break;
 	case 0x2b: /* Tab */
 		mask |= TAB5_BTN_MAP;
+		break;
+	case 0x0a: /* G */
+		mask |= TAB5_BTN_GYRO;
+		break;
+	case 0x2f: /* [ */
+		mask |= TAB5_BTN_SENS_DOWN;
+		break;
+	case 0x30: /* ] */
+		mask |= TAB5_BTN_SENS_UP;
 		break;
 	default:
 		if (keycode >= 0x1e && keycode <= 0x26) {
@@ -701,6 +712,14 @@ void gamepadPoll(void)
 		}
 	}
 
+#if CONFIG_HW_M5STACK_TAB5
+	int pressed = newJoyVal & ~oldPollJsVal;
+	const char *msg = NULL;
+	if (pressed & TAB5_BTN_GYRO) msg = tab5_imu_toggle();
+	if (pressed & TAB5_BTN_SENS_DOWN) msg = tab5_imu_sensitivity(-1);
+	if (pressed & TAB5_BTN_SENS_UP) msg = tab5_imu_sensitivity(+1);
+	if (msg && gamestate == GS_LEVEL) players[consoleplayer].message = msg;
+#endif
 	oldPollJsVal=newJoyVal;
 }
 

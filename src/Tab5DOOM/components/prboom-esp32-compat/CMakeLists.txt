@@ -10,6 +10,7 @@ idf_component_register(
         "spi_lcd.c"
         "tab5_storage.c"
         "tab5_usbpad.c"
+        "tab5_imu.c"
         "tab5_wad.c"
         "lx_hid_parse.c"
     INCLUDE_DIRS "include"
@@ -20,7 +21,7 @@ idf_component_register(
 
 if(CONFIG_HW_M5STACK_TAB5)
     idf_component_optional_requires(PUBLIC m5stack_tab5)
-    idf_component_optional_requires(PRIVATE esp_driver_ppa esp_timer esp_mm esp_lcd espressif__usb espressif__usb_host_hid)
+    idf_component_optional_requires(PRIVATE esp_driver_ppa esp_timer esp_mm esp_lcd espressif__usb espressif__usb_host_hid espressif__bmi270)
 endif()
 
 # Silent build: everything is mixed and metered in the log, but only zeros reach the codec.

@@ -1,3 +1,6 @@
 # Codex/local build artifacts
 .codex_build/
 .codex_tmp/
+
+# A stray copy; the real file is in prboom-esp32-compat/
+src/Tab5DOOM/main/prboom-support.wad

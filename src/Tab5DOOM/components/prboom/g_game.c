@@ -87,6 +87,12 @@
 #include "r_demo.h"
 #include "r_fps.h"
 
+#include "sdkconfig.h"
+#if CONFIG_HW_M5STACK_TAB5
+/* tab5_imu.c, in prboom-esp32-compat: gyroscope and USB pad right stick, angleturn units */
+int tab5_aim_turn(void);
+#endif
+
 #define SAVEGAMESIZE  0x20000
 #define SAVESTRINGSIZE  24
 
@@ -453,7 +459,13 @@ void G_BuildTiccmd(ticcmd_t* cmd)
     }
 
   // mouse
-
+#if CONFIG_HW_M5STACK_TAB5
+  {
+    /* gyroscope and the right stick of a USB pad */
+    int turn = cmd->angleturn + tab5_aim_turn();
+    cmd->angleturn = turn > 32767 ? 32767 : turn < -32768 ? -32768 : turn;
+  }
+#endif
 
   if (forward > MAXPLMOVE)
     forward = MAXPLMOVE;

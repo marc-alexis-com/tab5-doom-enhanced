@@ -21,6 +21,10 @@ enum {
 	TAB5_BTN_ESCAPE      = 1 << 9,
 	TAB5_BTN_PAUSE       = 1 << 10,
 	TAB5_BTN_WEAPON      = 1 << 11,
+	/* Settings, handled in gamepadPoll(), never sent to the game as keys */
+	TAB5_BTN_GYRO        = 1 << 12,     /* G: gyro aiming on/off */
+	TAB5_BTN_SENS_DOWN   = 1 << 13,     /* [ */
+	TAB5_BTN_SENS_UP     = 1 << 14,     /* ] */
 };
 
 /* Keys held on the Tab5 Keyboard and the USB pad, as TAB5_BTN_* bits. Same task as gamepadPoll() only. */
