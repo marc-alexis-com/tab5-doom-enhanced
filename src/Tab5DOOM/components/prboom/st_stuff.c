@@ -48,6 +48,15 @@
 #include "dstrings.h"
 #include "r_draw.h"
 
+#include "sdkconfig.h"
+#if CONFIG_HW_M5STACK_TAB5
+/* tab5_cam.c, in prboom-esp32-compat (that component depends on this one, not the reverse) */
+#define FACE_W 24
+#define FACE_H 36
+void tab5_cam_set_palette(const unsigned char *playpal);
+const unsigned char *tab5_cam_face(void);
+#endif
+
 //
 // STATUS BAR DATA
 //
@@ -758,6 +767,39 @@ static void ST_doPaletteStuff(void)
   }
 }
 
+#if CONFIG_HW_M5STACK_TAB5
+/* The Tab5's camera in place of Doomguy (tab5_cam.c): drawn over his patch on every frame,
+ * in the same rectangle, stretched like the rest of the status bar. */
+static void ST_drawCameraFace(void)
+{
+  static boolean palette_sent;
+  const unsigned char *face;
+  const patchnum_t *p;
+  int x0, y0, y1, x, y;
+
+  if (!palette_sent) {
+    tab5_cam_set_palette(W_CacheLumpName("PLAYPAL"));
+    W_UnlockLumpName("PLAYPAL");
+    palette_sent = true;
+  }
+  face = tab5_cam_face();
+  if (!face || !*w_faces.on || *w_faces.inum < 0)
+    return;
+  p = &w_faces.p[*w_faces.inum];
+  x0 = ST_FACESX - p->leftoffset;
+  y0 = (ST_FACESY - p->topoffset) * SCREENHEIGHT / 200;
+  y1 = (ST_FACESY - p->topoffset + p->height) * SCREENHEIGHT / 200;
+  if (x0 < 0 || x0 + p->width > SCREENWIDTH || y0 < 0 || y1 > SCREENHEIGHT || y1 <= y0)
+    return;
+  for (y = y0; y < y1; y++) {
+    byte *dst = screens[0].data + y * screens[0].byte_pitch + x0;
+    const unsigned char *src = face + (y - y0) * FACE_H / (y1 - y0) * FACE_W;
+    for (x = 0; x < p->width; x++)
+      dst[x] = src[x * FACE_W / p->width];
+  }
+}
+#endif
+
 static void ST_drawWidgets(boolean refresh)
 {
   int i;
@@ -811,6 +853,9 @@ static void ST_drawWidgets(boolean refresh)
     STlib_updateMultIcon(&w_arms[i], refresh);
 
   STlib_updateMultIcon(&w_faces, refresh);
+#if CONFIG_HW_M5STACK_TAB5
+  ST_drawCameraFace();
+#endif
 
   for (i=0;i<3;i++)
     STlib_updateMultIcon(&w_keyboxes[i], refresh);

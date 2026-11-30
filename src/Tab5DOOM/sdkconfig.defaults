@@ -29,3 +29,8 @@ CONFIG_BSP_DISPLAY_LVGL_FULL_REFRESH=y
 
 # WAD files on the microSD card have long names (freedoom2.wad, plutonia.wad)
 CONFIG_FATFS_LFN_HEAP=y
+
+# Front camera (SC2356, driven as SC202CS): the face in the status bar
+CONFIG_CAMERA_SC202CS=y
+# its auto exposure and white balance (otherwise the picture stays black)
+CONFIG_ESP_VIDEO_ENABLE_ISP_PIPELINE_CONTROLLER=y

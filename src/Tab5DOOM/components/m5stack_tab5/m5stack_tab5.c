@@ -67,8 +67,12 @@ esp_err_t bsp_cam_osc_init(void)
     timer_conf.freq_hz         = 24000000;  // <<<< change this to the frequency you want
     timer_conf.speed_mode      = LEDC_LOW_SPEED_MODE;
     timer_conf.deconfigure     = false;
-    timer_conf.clk_cfg         = LEDC_AUTO_CLK;
-    timer_conf.timer_num       = LEDC_TIMER_0;
+    /* All low-speed LEDC timers share one clock source: the 80 MHz PLL, the only one that
+     * gives 24 MHz, and the backlight's timer names it too (bsp_display_brightness_init). */
+    timer_conf.clk_cfg         = LEDC_USE_PLL_DIV_CLK;
+    /* Timer 1: timer 0 drives the backlight at 5 kHz (bsp_display_brightness_init), and
+     * sharing it would leave one of the two at the other's frequency. */
+    timer_conf.timer_num       = LEDC_TIMER_1;
     esp_err_t err              = ledc_timer_config(&timer_conf);
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "ledc_timer_config failed for freq %d, rc=%x", 24000000, err);
@@ -79,7 +83,7 @@ esp_err_t bsp_cam_osc_init(void)
     ch_conf.speed_mode = LEDC_LOW_SPEED_MODE;
     ch_conf.channel    = LEDC_CHANNEL_0;
     ch_conf.intr_type  = LEDC_INTR_DISABLE;
-    ch_conf.timer_sel  = LEDC_TIMER_0;
+    ch_conf.timer_sel  = LEDC_TIMER_1;
     ch_conf.duty       = 1;
     ch_conf.hpoint     = 0;
     ch_conf.sleep_mode = LEDC_SLEEP_MODE_KEEP_ALIVE;
@@ -1130,7 +1134,8 @@ esp_err_t bsp_display_brightness_init(void)
                                                      .timer_num       = LEDC_TIMER_0,
                                                      .freq_hz         = 5000,
                                                      // .freq_hz = 20000,
-                                                     .clk_cfg = LEDC_AUTO_CLK};
+                                                     /* the camera clock's source (bsp_cam_osc_init) */
+                                                     .clk_cfg = LEDC_USE_PLL_DIV_CLK};
     ESP_ERROR_CHECK(ledc_timer_config(&lcd_backlight_timer));
 
     const ledc_channel_config_t lcd_backlight_channel = {.gpio_num   = BSP_LCD_BACKLIGHT,
