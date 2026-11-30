@@ -5,9 +5,8 @@
  * Their look comes from the WAD (tab5_hud_theme.c, built once by the engine): a dark floor flat,
  * bevelled panels, Doom's message font and the status bar's red digits.
  *
- * Engine side (core 0, tab5_hud_frame): every 30 ms, a 152x160 mini-map around the player in
- * the automap's colours (red walls, brown floor steps, yellow ceiling steps, white arrow),
- * turning so that the player faces up (monsters as dots were tried: confetti all over); every second, the RX8130 clock
+ * Engine side (core 0, tab5_hud_frame): every 66 ms, a 152x160 mini-map around the player (see
+ * build_map), turning so that the player faces up; every second, the RX8130 clock
  * and the INA226 battery monitor. The result goes into one of two hud_t.
  *
  * Display side (core 1, tab5_hud_blit): each DPI frame buffer keeps what its map shows and only
@@ -27,6 +26,11 @@
 #include "d_player.h"
 #include "r_state.h"
 #include "tables.h"
+#include "r_main.h"
+#include "w_wad.h"
+
+#include <math.h>
+#include <stdlib.h>
 
 #include <stdio.h>
 #include <string.h>
@@ -53,12 +57,10 @@ static const char *TAG = "tab5_hud";
 #define STATS_Y0    228         /* battery, volume, gyro: rows 228..599 */
 #define STATS_Y1    600
 
-/* The automap's palette indices (am_map.c) */
-enum { M_BG = 0, M_WALL = 176, M_FLOOR = 64, M_CEIL = 231, M_PLAYER = 209 };
 
 typedef struct {
-    uint8_t *map;               /* MAP_W x MAP_H palette indices, column-major (a column is a
-                                 * panel row), PSRAM */
+    uint16_t *map;              /* MAP_W x MAP_H RGB565, column-major (a column is a panel
+                                 * row), PSRAM */
     char clock[8];
     char battery[12];
     char power[16];
@@ -161,99 +163,249 @@ static void read_battery(hud_t *h)
              (ma < 0 ? -ma : ma) % 1000 / 100);
 }
 
-/* ------------------------------------------------------------------ mini-map */
+/* ------------------------------------------------------------------ mini-map
+ *
+ * A map seen from above rather than the automap's lines: every pixel looks up the sector under it
+ * (R_PointInSubsector, at half resolution) and takes the average colour of its floor flat, lit
+ * by the sector's light; only sectors already seen (one of their lines is on the automap, or
+ * all with the computer map). Walls are then drawn anti-aliased (Xiaolin Wu), locked doors in
+ * their key's colour; the player is a white arrow with a dark outline and a translucent cone. */
 
-static void plot(uint8_t *m, int x, int y, uint8_t c)
+static inline uint16_t rgb(int r, int g, int b)
 {
-    if ((unsigned)x < MAP_W && (unsigned)y < MAP_H) m[x * MAP_H + y] = c;
+    r = r < 0 ? 0 : r > 255 ? 255 : r;
+    g = g < 0 ? 0 : g > 255 ? 255 : g;
+    b = b < 0 ? 0 : b > 255 ? 255 : b;
+    return (r >> 3) << 11 | (g >> 2) << 5 | b >> 3;
 }
 
-/* Liang-Barsky against the rectangle, then Bresenham, 2 pixels thick */
-static void line(uint8_t *m, int x0, int y0, int x1, int y1, uint8_t c)
+static inline uint16_t blend(uint16_t a, uint16_t b, int t)     /* t: 0..256 of b */
 {
-    float t0 = 0, t1 = 1, dx = x1 - x0, dy = y1 - y0;
-    const float p[4] = {-dx, dx, -dy, dy};
-    const float q[4] = {x0, MAP_W - 1 - x0, y0, MAP_H - 1 - y0};
-    for (int i = 0; i < 4; i++) {
-        if (p[i] == 0) {
-            if (q[i] < 0) return;
-        } else {
-            float r = q[i] / p[i];
-            if (p[i] < 0) {
-                if (r > t1) return;
-                if (r > t0) t0 = r;
+    int ra = a >> 11, ga = (a >> 5) & 63, ba = a & 31;
+    int rb = b >> 11, gb = (b >> 5) & 63, bb = b & 31;
+    return (ra + ((rb - ra) * t >> 8)) << 11 | (ga + ((gb - ga) * t >> 8)) << 5 | (ba + ((bb - ba) * t >> 8));
+}
+
+static inline void mplot(uint16_t *m, int x, int y, uint16_t c, int t)
+{
+    if ((unsigned)x < MAP_W && (unsigned)y < MAP_H) {
+        uint16_t *p = &m[x * MAP_H + y];
+        *p = t >= 256 ? c : blend(*p, c, t);
+    }
+}
+
+/* Xiaolin Wu's line, about 1.6 pixels wide (two passes half a pixel apart) */
+static void wu_line(uint16_t *m, float x0, float y0, float x1, float y1, uint16_t c)
+{
+    for (int pass = 0; pass < 2; pass++) {
+        float ax = x0, ay = y0, bx = x1, by = y1;
+        bool steep = fabsf(by - ay) > fabsf(bx - ax);
+        if (steep) { float t = ax; ax = ay; ay = t; t = bx; bx = by; by = t; }
+        if (ax > bx) { float t = ax; ax = bx; bx = t; t = ay; ay = by; by = t; }
+        float off = pass ? 0.6f : 0;
+        float dx = bx - ax, grad = dx == 0 ? 1 : (by - ay) / dx;
+        float y = ay + off + grad * (roundf(ax) - ax);
+        for (int x = (int)roundf(ax); x <= (int)roundf(bx); x++, y += grad) {
+            int yi = (int)floorf(y);
+            int f = (int)((y - yi) * 256);
+            if (steep) {
+                mplot(m, yi, x, c, 256 - f);
+                mplot(m, yi + 1, x, c, f);
             } else {
-                if (r < t0) return;
-                if (r < t1) t1 = r;
+                mplot(m, x, yi, c, 256 - f);
+                mplot(m, x, yi + 1, c, f);
             }
+            if (x < -MAP_H || x > MAP_W + MAP_H) break;   /* clipped by mplot; stop far out */
         }
     }
-    int ax = x0 + t0 * dx, ay = y0 + t0 * dy, bx = x0 + t1 * dx, by = y0 + t1 * dy;
-    int sx = ax < bx ? 1 : -1, sy = ay < by ? 1 : -1;
-    int ex = bx > ax ? bx - ax : ax - bx, ey = -(by > ay ? by - ay : ay - by), err = ex + ey;
-    bool steep = -ey > ex;
-    for (;;) {
-        plot(m, ax, ay, c);
-        if (steep) plot(m, ax + 1, ay, c); else plot(m, ax, ay + 1, c);
-        if (ax == bx && ay == by) break;
-        int e2 = 2 * err;
-        if (e2 >= ey) { err += ey; ax += sx; }
-        if (e2 <= ex) { err += ex; ay += sy; }
+}
+
+/* map coordinates -> mini-map pixel (floats), player at the centre facing up */
+static void to_map(int x, int y, int px, int py, float s, float c, float *mx, float *my)
+{
+    float dx = x - px, dy = y - py;
+    *mx = MAP_W / 2 + (dx * s - dy * c) / (1 << MAP_SCALE);
+    *my = MAP_H / 2 - (dx * c + dy * s) / (1 << MAP_SCALE);
+}
+
+static uint16_t *sector_col;            /* numsectors: floor colour, 0 = not seen yet */
+static int sector_col_n;
+static int colour_age;                  /* builds left before the colours are made again */
+static uint32_t *flat_avg;              /* numflats: RGB888 | 1 << 24 once computed */
+static int flat_avg_n;
+
+static void flat_colour(int flat, int *r, int *g, int *b)
+{
+    *r = *g = *b = 60;
+    if (flat < 0 || flat >= numflats) return;
+    if (flat_avg_n != numflats) {
+        free(flat_avg);
+        flat_avg = heap_caps_calloc(numflats, 4, MALLOC_CAP_SPIRAM);
+        flat_avg_n = flat_avg ? numflats : 0;
+    }
+    if (!flat_avg) return;
+    if (!(flat_avg[flat] >> 24)) {
+        const uint8_t *f = W_CacheLumpNum(firstflat + flat);
+        long sr = 0, sg = 0, sb = 0;
+        for (int i = 0; i < 4096; i++) {
+            uint16_t c = theme_pal[f[i]];
+            sr += (c >> 11) << 3;
+            sg += ((c >> 5) & 63) << 2;
+            sb += (c & 31) << 3;
+        }
+        W_UnlockLumpNum(firstflat + flat);
+        flat_avg[flat] = 1u << 24 | (sr / 4096) << 16 | (sg / 4096) << 8 | sb / 4096;
+    }
+    *r = flat_avg[flat] >> 16 & 255;
+    *g = flat_avg[flat] >> 8 & 255;
+    *b = flat_avg[flat] & 255;
+}
+
+static uint16_t key_colour(int special)
+{
+    switch (special) {
+    case 26: case 32: case 99: case 133: return rgb(80, 120, 255);    /* blue */
+    case 27: case 34: case 136: case 137: return rgb(255, 220, 40);   /* yellow */
+    case 28: case 33: case 134: case 135: return rgb(255, 50, 40);    /* red */
+    default: return 0;
     }
 }
 
-/* map coordinates -> mini-map pixel, player at the centre facing up */
-static void to_map(int x, int y, int px, int py, int s, int c, int *mx, int *my)
-{
-    long dx = x - px, dy = y - py;
-    long rx = (dx * s - dy * c) >> FRACBITS;
-    long fy = (dx * c + dy * s) >> FRACBITS;
-    *mx = MAP_W / 2 + (int)(rx >> MAP_SCALE);
-    *my = MAP_H / 2 - (int)(fy >> MAP_SCALE);
-}
+static int64_t map_t[4];               /* time of each part of the last build_map, us */
 
 static void build_map(hud_t *h)
 {
-    uint8_t *m = h->map;
-    memset(m, M_BG, MAP_W * MAP_H);
+    int64_t t0 = esp_timer_get_time();
+    uint16_t *m = h->map;
+    const uint16_t bg = rgb(8, 8, 10);
+    for (int i = 0; i < MAP_W * MAP_H; i++) m[i] = bg;
     player_t *p = &players[consoleplayer];
-    h->in_level = gamestate == GS_LEVEL && p->mo;
-    if (!h->in_level) {
-        return;
-    }
+    h->in_level = gamestate == GS_LEVEL && p->mo && theme_ok;
+    if (!h->in_level) return;
+
     int px = p->mo->x >> FRACBITS, py = p->mo->y >> FRACBITS;
     int fa = p->mo->angle >> ANGLETOFINESHIFT;
-    int s = finesine[fa], c = finecosine[fa];   /* FRACUNIT = 1.0 */
-    int range = (MAP_H << MAP_SCALE) * 3 / 4;   /* farther than any corner */
+    float s = finesine[fa] / 65536.0f, c = finecosine[fa] / 65536.0f;
     bool all = p->powers[pw_allmap] != 0;
 
+    /* each sector's floor colour once (its flat's average, lit), 0 while not seen: a sector is
+     * seen once one of its lines is on the automap */
+    if (sector_col_n != numsectors) {
+        free(sector_col);
+        sector_col = heap_caps_malloc(numsectors * 2, MALLOC_CAP_SPIRAM);
+        sector_col_n = sector_col ? numsectors : 0;
+        colour_age = 0;
+    }
+    if (!sector_col) return;
+    /* every 8th build (about half a second): newly seen rooms appear with that delay */
+    static int colour_level = -1;
+    if (colour_level != gamemap) {
+        colour_level = gamemap;
+        colour_age = 0;
+    }
+    bool recolour = colour_age-- <= 0;
+    if (recolour) {
+        colour_age = 8;
+        memset(sector_col, 0, numsectors * 2);
+    }
+    for (int i = 0; i < numlines && recolour; i++) {
+        const line_t *l = &lines[i];
+        if (!(l->flags & ML_MAPPED) && !all) continue;
+        for (int k = 0; k < 2; k++) {
+            const sector_t *sec = k ? l->backsector : l->frontsector;
+            if (!sec || sector_col[sec - sectors]) continue;
+            int r, g, b;
+            flat_colour(flattranslation[sec->floorpic], &r, &g, &b);
+            int light = sec->lightlevel + 100;
+            uint16_t col = rgb(r * light / 300, g * light / 300, b * light / 300);
+            sector_col[sec - sectors] = col ? col : 1;
+        }
+    }
+
+    int64_t t1 = esp_timer_get_time();
+    /* floors: one sector lookup per 4x4 pixels (R_PointInSubsector is the dearest part: 7 ms
+     * for one per 2x2), the world position stepped in fixed point (x right = (s, -c), y down =
+     * (-c, -s), 4 pixels each); the anti-aliased walls drawn over hide the blocky edges */
+    const fixed_t stp = 4 << MAP_SCALE;                 /* map units per 4 pixels */
+    const fixed_t fs = finesine[fa], fc = finecosine[fa];
+    const int x0u = -((MAP_W / 2 - 2) << MAP_SCALE), y0u = (MAP_H / 2 - 2) << MAP_SCALE;
+    fixed_t row_x = (px << FRACBITS) + x0u * fs + y0u * fc;
+    fixed_t row_y = (py << FRACBITS) - x0u * fc + y0u * fs;
+    for (int x = 0; x < MAP_W; x += 4) {
+        fixed_t wx = row_x, wy = row_y;
+        for (int y = 0; y < MAP_H; y += 4) {
+            uint16_t c16 = sector_col[R_PointInSubsector(wx, wy)->sector - sectors];
+            if (c16)
+                for (int k = 0; k < 4 && x + k < MAP_W; k++) {
+                    uint16_t *col = &m[(x + k) * MAP_H + y];
+                    col[0] = col[1] = col[2] = col[3] = c16;
+                }
+            wx -= stp * fc;
+            wy -= stp * fs;
+        }
+        row_x += stp * fs;
+        row_y -= stp * fc;
+    }
+
+    int64_t t2 = esp_timer_get_time();
+    /* walls and steps, anti-aliased; locked doors in their key's colour */
+    const uint16_t wall = rgb(235, 220, 190), step = rgb(150, 130, 100);
+    int range = (MAP_H << MAP_SCALE) * 3 / 4;
     for (int i = 0; i < numlines; i++) {
         const line_t *l = &lines[i];
         if (l->flags & ML_DONTDRAW) continue;
         if (!(l->flags & ML_MAPPED) && !all) continue;
-        uint8_t col;
-        if (!l->backsector || (l->flags & ML_SECRET)) col = M_WALL;
-        else if (l->backsector->floorheight != l->frontsector->floorheight) col = M_FLOOR;
-        else if (l->backsector->ceilingheight != l->frontsector->ceilingheight) col = M_CEIL;
-        else continue;                          /* like the automap: nothing to see */
-        int x[2] = {l->v1->x >> FRACBITS, l->v2->x >> FRACBITS};
-        int y[2] = {l->v1->y >> FRACBITS, l->v2->y >> FRACBITS};
-        if ((x[0] < px - range && x[1] < px - range) || (x[0] > px + range && x[1] > px + range) ||
-            (y[0] < py - range && y[1] < py - range) || (y[0] > py + range && y[1] > py + range)) {
+        uint16_t col = key_colour(l->special);
+        if (!col) {
+            if (!l->backsector || (l->flags & ML_SECRET)) col = wall;
+            else if (l->backsector->floorheight != l->frontsector->floorheight ||
+                     l->backsector->ceilingheight != l->frontsector->ceilingheight) col = step;
+            else continue;
+        }
+        int x0 = l->v1->x >> FRACBITS, y0 = l->v1->y >> FRACBITS;
+        int x1 = l->v2->x >> FRACBITS, y1 = l->v2->y >> FRACBITS;
+        if ((x0 < px - range && x1 < px - range) || (x0 > px + range && x1 > px + range) ||
+            (y0 < py - range && y1 < py - range) || (y0 > py + range && y1 > py + range)) {
             continue;
         }
-        int ax, ay, bx, by;
-        to_map(x[0], y[0], px, py, s, c, &ax, &ay);
-        to_map(x[1], y[1], px, py, s, c, &bx, &by);
-        line(m, ax, ay, bx, by, col);
+        float ax, ay, bx, by;
+        to_map(x0, y0, px, py, s, c, &ax, &ay);
+        to_map(x1, y1, px, py, s, c, &bx, &by);
+        wu_line(m, ax, ay, bx, by, col);
     }
-    /* the player: the automap's arrow, pointing up */
-    static const signed char arrow[][4] = {
-        {0, -9, 0, 9}, {0, -9, -5, -4}, {0, -9, 5, -4}, {-4, 7, 0, 3}, {4, 7, 0, 3},
+
+    int64_t t3 = esp_timer_get_time();
+    /* the player: a translucent cone of view (its mask computed once), then a white arrow
+     * outlined in black */
+    const float cx = MAP_W / 2 - 0.5f, cy = MAP_H / 2 - 0.5f;
+    const uint16_t cone = rgb(255, 230, 120);
+    static uint8_t *cone_mask;              /* MAP_W x MAP_H/2, column-major */
+    if (!cone_mask) {
+        cone_mask = heap_caps_calloc(MAP_W * (MAP_H / 2), 1, MALLOC_CAP_SPIRAM);
+        for (int x = 0; cone_mask && x < MAP_W; x++)
+            for (int y = 0; y < MAP_H / 2; y++) {
+                float dx = x - cx, dy = cy - y, d2 = dx * dx + dy * dy;
+                if (d2 < 40 * 40 && fabsf(dx) * 1.4f < dy) cone_mask[x * (MAP_H / 2) + y] = (uint8_t)(80 * (1 - sqrtf(d2) / 40));
+            }
+    }
+    for (int x = MAP_W / 2 - 32; cone_mask && x < MAP_W / 2 + 32; x++)
+        for (int y = MAP_H / 2 - 42; y < MAP_H / 2; y++) {
+            int a = cone_mask[x * (MAP_H / 2) + y];
+            if (a) mplot(m, x, y, cone, a);
+        }
+    static const float arrow[][4] = {
+        {0, -8, 0, 7}, {0, -8, -5, -3}, {0, -8, 5, -3}, {-4, 7, 0, 3}, {4, 7, 0, 3},
     };
-    for (unsigned k = 0; k < sizeof(arrow) / sizeof(arrow[0]); k++)
-        line(m, MAP_W / 2 + arrow[k][0], MAP_H / 2 + arrow[k][1], MAP_W / 2 + arrow[k][2],
-             MAP_H / 2 + arrow[k][3], M_PLAYER);
+    const uint16_t outline = rgb(0, 0, 0), white = rgb(255, 255, 255);
+    for (int pass = 0; pass < 2; pass++)
+        for (unsigned k = 0; k < sizeof(arrow) / sizeof(arrow[0]); k++)
+            for (int o = 0; o < (pass ? 1 : 4); o++) {
+                float ox = pass ? 0 : (o & 1 ? 1 : -1), oy = pass ? 0 : (o & 2 ? 1 : -1);
+                wu_line(m, cx + arrow[k][0] + ox, cy + arrow[k][1] + oy, cx + arrow[k][2] + ox,
+                        cy + arrow[k][3] + oy, pass ? white : outline);
+            }
+    int64_t t4 = esp_timer_get_time();
+    map_t[0] = t1 - t0; map_t[1] = t2 - t1; map_t[2] = t3 - t2; map_t[3] = t4 - t3;
 }
 
 /* -------------------------------------------------------------- the death selfie */
@@ -363,7 +515,7 @@ void tab5_hud_frame(uint8_t *screen)
     death_selfie(screen);
     if (help_shown) draw_help(screen);
     if (now < next_map || !hud[0].map || !hud[1].map) return;
-    next_map = now + 30000;
+    next_map = now + 66000;
 
     int seq = hud_seq;
     hud_t *h = &hud[(seq + 1) & 1];
@@ -372,6 +524,15 @@ void tab5_hud_frame(uint8_t *screen)
     memcpy(h->battery, cur->battery, sizeof(h->battery));
     memcpy(h->power, cur->power, sizeof(h->power));
     build_map(h);
+    {
+        static int64_t log_at;
+        int64_t spent = esp_timer_get_time() - now;
+        if (now > log_at && h->in_level) {
+            log_at = now + 10000000;
+            ESP_LOGI(TAG, "mini-map built in %lld us: sectors %lld, floors %lld, walls %lld, player %lld",
+                     spent, map_t[0], map_t[1], map_t[2], map_t[3]);
+        }
+    }
     if (now >= next_slow) {
         next_slow = now + 1000000;
         read_clock(h);
@@ -387,7 +548,7 @@ void tab5_hud_frame(uint8_t *screen)
 void tab5_hud_init(void)
 {
     for (int i = 0; i < 2; i++) {
-        hud[i].map = heap_caps_calloc(1, MAP_W * MAP_H, MALLOC_CAP_SPIRAM);
+        hud[i].map = heap_caps_calloc(MAP_W * MAP_H, 2, MALLOC_CAP_SPIRAM);
     }
     i2c_master_bus_handle_t bus = bsp_i2c_get_handle();
     const i2c_device_config_t rtc_cfg = {.dev_addr_length = I2C_ADDR_BIT_LEN_7, .device_address = 0x32, .scl_speed_hz = 400000};
@@ -423,7 +584,7 @@ static uint16_t *fbs[2];
 static int fb_seq[2] = {-1, -1};        /* the hud_t each frame buffer shows */
 static char fb_text[2][96];             /* its text */
 static int fb_pressed[2];               /* its lit buttons */
-static uint8_t *fb_map[2];              /* its map, as palette indices */
+static uint16_t *fb_map[2];             /* its map */
 static volatile int pressed_mask;
 
 void tab5_hud_pressed(int mask)
@@ -461,15 +622,15 @@ static void draw_text(uint16_t *fb, const hud_t *h)
 
 static void draw_map(uint16_t *fb, int i, const hud_t *h)
 {
-    uint8_t *shown = fb_map[i];
-    const uint8_t *m = h->map;
+    uint16_t *shown = fb_map[i];
+    const uint16_t *m = h->map;
     for (int x = 0; x < MAP_W; x++) {
         uint16_t *row = &fb[tab5_hud_index(MAP_X + x, MAP_Y)];   /* one panel row */
-        const uint8_t *col = &m[x * MAP_H];
-        uint8_t *was = &shown[x * MAP_H];
+        const uint16_t *col = &m[x * MAP_H];
+        uint16_t *was = &shown[x * MAP_H];
         for (int y = 0; y < MAP_H; y++) {
             if (col[y] != was[y]) {
-                row[y] = theme_pal[col[y]];
+                row[y] = col[y];
                 was[y] = col[y];
             }
         }
@@ -484,9 +645,9 @@ void tab5_hud_blit(uint16_t *fb)
         /* first sight of this buffer: both bands from the theme */
         i = fbs[0] ? 1 : 0;
         fbs[i] = fb;
-        fb_map[i] = heap_caps_malloc(MAP_W * MAP_H, MALLOC_CAP_SPIRAM);
+        fb_map[i] = heap_caps_malloc(MAP_W * MAP_H * 2, MALLOC_CAP_SPIRAM);
         if (!fb_map[i]) return;
-        memset(fb_map[i], 0xff, MAP_W * MAP_H);     /* nothing drawn yet: all differ */
+        for (int k = 0; k < MAP_W * MAP_H; k++) fb_map[i][k] = 0x0821;   /* matches no map pixel */
         memcpy(fb, theme_right[0], 160 * 720 * 2);
         memcpy(LEFT(fb), theme_left, 160 * 720 * 2);
         fb_pressed[i] = 0;

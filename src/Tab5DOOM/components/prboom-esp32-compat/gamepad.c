@@ -756,6 +756,9 @@ void gamepadPoll(void)
 	/* Face down on the table: pause and silence; face up again: the game goes on. */
 	static bool flip_paused;
 	bool flipped = tab5_imu_flipped();
+#ifdef TAB5_SCREENSHOT
+	flipped = false;	/* test build: the board may lie face down on the desk */
+#endif
 	tab5_sound_hold(flipped);
 	if (flipped != flip_paused) {
 		bool toggle = flipped ? gamestate == GS_LEVEL && !paused && !menuactive : paused;
