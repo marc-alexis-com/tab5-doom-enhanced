@@ -133,7 +133,7 @@ player and the DOSBox team for the OPL emulator; the
 [ESP32-P4 Launcher](https://github.com/giltal/ESP32_P4_Launcher) for its HID report parser (MIT)
 and its measurements; [Tab5Doom2](https://github.com/tpklge/Tab5Doom2) for showing the Tab5 could
 do 35 fps; M5Stack for the Tab5 demo's camera and IMU paths (MIT); Jibb Smart's GyroWiki for gyro
-aiming done right; Daniel Hepper's public-domain 8×8 font.
+aiming done right; Daniel Hepper's public-domain 8×8 font. The Tab5 in the picture at the top is The Pi Hut's product photo of M5Stack's device, with this port's screen put in.
 
 ## Legal
 
