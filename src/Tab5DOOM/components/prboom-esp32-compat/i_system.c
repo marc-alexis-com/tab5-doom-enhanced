@@ -74,6 +74,10 @@
 
 #include "esp_partition.h"
 #include "spi_flash_mmap.h"
+#include "sdkconfig.h"
+#if CONFIG_HW_M5STACK_TAB5
+#include "tab5_wad.h"
+#endif
 
 #ifdef __GNUG__
 #pragma implementation "i_system.h"
@@ -178,6 +182,7 @@ const char* I_SigString(char* buf, size_t sz, int signum)
 
 typedef struct {
 	const esp_partition_t* part;
+	bool in_memory;                 /* a WAD loaded from the card, or the built-in prboom.wad */
 	const void *mmap_base;
 	spi_flash_mmap_handle_t mmap_handle;
 	int offset;
@@ -189,17 +194,29 @@ static FileDesc fds[32];
 static int I_ValidFd(int fd)
 {
 	return fd >= 0 && fd < (int)(sizeof(fds) / sizeof(fds[0])) &&
-	       fds[fd].part != NULL;
+	       (fds[fd].part != NULL || fds[fd].in_memory);
 }
 
 int I_Open(const char *wad, int flags) {
 	int x=3;
 	(void)flags;
-	while (x < (int)(sizeof(fds) / sizeof(fds[0])) && fds[x].part!=NULL) x++;
+	while (x < (int)(sizeof(fds) / sizeof(fds[0])) && I_ValidFd(x)) x++;
 	if (x == (int)(sizeof(fds) / sizeof(fds[0]))) {
 		lprintf(LO_ERROR, "I_Open: file descriptor table is full\n");
 		return -1;
 	}
+#if CONFIG_HW_M5STACK_TAB5
+	const uint8_t *data;
+	size_t size;
+	if (tab5_wad_lookup(wad, &data, &size)) {
+		fds[x].in_memory = true;
+		fds[x].mmap_base = data;
+		fds[x].offset = 0;
+		fds[x].size = (int)size;
+		lprintf(LO_INFO, "I_Open: %s from memory, %d bytes\n", wad, fds[x].size);
+		return x;
+	}
+#endif
 	if (strcmp(wad, "DOOM1.WAD")==0) {
 		fds[x].part=esp_partition_find_first(66, 6, NULL);
 		if (!fds[x].part) {
@@ -268,7 +285,7 @@ void I_Close(int fd) {
 		lprintf(LO_WARN, "I_Close: invalid file descriptor %d\n", fd);
 		return;
 	}
-	if (fds[fd].mmap_base) {
+	if (fds[fd].mmap_base && !fds[fd].in_memory) {
 		spi_flash_munmap(fds[fd].mmap_handle);
 	}
 	memset(&fds[fd], 0, sizeof(fds[fd]));

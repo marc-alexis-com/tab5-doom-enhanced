@@ -25,6 +25,7 @@
 #include "spi_lcd.h"
 #include "tab5_storage.h"
 #include "tab5_sound.h"
+#include "tab5_wad.h"
 
 
 extern void jsInit();
@@ -37,8 +38,10 @@ void doomEngineTask(void *pvParameters)
                         "-warp", "1", "1", "-skill", "1", NULL};
     doom_main(8, argv);
 #else
-    char const *argv[]={"doom","-cout","ICWEFDA", NULL};
-    doom_main(3, argv);
+    const char **argv;
+    tab5_wad_choose();
+    int argc = tab5_wad_argv(&argv);
+    doom_main(argc, argv);
 #endif
 }
 

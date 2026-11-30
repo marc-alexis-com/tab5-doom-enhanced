@@ -83,6 +83,14 @@
 #include "lprintf.h"  // jff 08/03/98 - declaration of lprintf
 #include "am_map.h"
 
+#include "sdkconfig.h"
+#if CONFIG_HW_M5STACK_TAB5
+#include <stdbool.h>
+/* tab5_wad.c, in prboom-esp32-compat (that component depends on this one, not the reverse) */
+const char *tab5_wad_iwad(void);
+bool tab5_wad_needs_support(void);
+#endif
+
 void GetFirstMap(int *ep, int *map); // Ty 08/29/98 - add "-warp x" functionality
 static void D_PageDrawer(void);
 
@@ -739,7 +747,11 @@ static void NormalizeSlashes(char *str)
 static char *FindIWADFile(void)
 {
   char  * iwad  = NULL;
+#if CONFIG_HW_M5STACK_TAB5
+  const char *hardcodedIWad=tab5_wad_iwad();   /* chosen in the boot menu */
+#else
   char *hardcodedIWad="DOOM1.WAD";
+#endif
   iwad=malloc(strlen(hardcodedIWad)+1);
   strcpy(iwad, hardcodedIWad);
 #if 0
@@ -858,6 +870,11 @@ static void IdentifyVersion (void)
       //jff 9/3/98 use logical output routine
       lprintf(LO_WARN,"Unknown Game Version, may not work\n");
     D_AddFile(iwad,source_iwad);
+#if CONFIG_HW_M5STACK_TAB5
+    /* prboom.wad's lumps are merged into the flash WAD, not into an IWAD from the card. */
+    if (tab5_wad_needs_support())
+      D_AddFile("prboom.wad",source_pre);
+#endif
     free(iwad);
   }
   else

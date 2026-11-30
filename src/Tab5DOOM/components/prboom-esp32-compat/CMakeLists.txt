@@ -9,7 +9,9 @@ idf_component_register(
         "psxcontroller.c"
         "spi_lcd.c"
         "tab5_storage.c"
+        "tab5_wad.c"
     INCLUDE_DIRS "include"
+    EMBED_FILES "prboom-support.wad"
     REQUIRES prboom esp_driver_gpio esp_driver_i2c esp_driver_spi freertos spi_flash esp_partition
     PRIV_REQUIRES esp_psram spiffs
 )
@@ -23,6 +25,12 @@ endif()
 option(TAB5_SOUND_MUTE "Mix sound and music but send silence to the speaker" OFF)
 if(TAB5_SOUND_MUTE)
     target_compile_definitions(${COMPONENT_LIB} PRIVATE TAB5_SOUND_MUTE=1)
+endif()
+
+# Developer check: serve the flash WAD from PSRAM as if it came from the SD card.
+option(TAB5_WAD_SELFTEST "Load the flash WAD into PSRAM and start it through the card path" OFF)
+if(TAB5_WAD_SELFTEST)
+    target_compile_definitions(${COMPONENT_LIB} PRIVATE TAB5_WAD_SELFTEST=1)
 endif()
 
 # Explicit developer-only hardware regression. Never included in normal builds.

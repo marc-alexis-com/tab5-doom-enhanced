@@ -60,20 +60,7 @@ typedef struct {
 
 #if CONFIG_HW_M5STACK_TAB5
 
-enum {
-	TAB5_BTN_UP          = 1 << 0,
-	TAB5_BTN_DOWN        = 1 << 1,
-	TAB5_BTN_LEFT        = 1 << 2,
-	TAB5_BTN_RIGHT       = 1 << 3,
-	TAB5_BTN_FIRE        = 1 << 4,
-	TAB5_BTN_USE         = 1 << 5,
-	TAB5_BTN_STRAFE      = 1 << 6,
-	TAB5_BTN_SPEED       = 1 << 7,
-	TAB5_BTN_MAP         = 1 << 8,
-	TAB5_BTN_ESCAPE      = 1 << 9,
-	TAB5_BTN_PAUSE       = 1 << 10,
-	TAB5_BTN_WEAPON      = 1 << 11,
-};
+/* TAB5_BTN_* masks: gamepad.h */
 
 static const char *TAG = "tab5_input";
 static bool tab5_kb_bus_ready;
@@ -543,36 +530,64 @@ static int tab5ReadKeyboardMask(void)
 	return keyboard_mask;
 }
 
-static int tab5ReadTouchMask(void)
+/*
+ * The image is rotated 90 degrees by the PPA while touch stays in panel-native
+ * portrait coordinates. Gives the touch point in the equivalent 1280x720
+ * landscape coordinates used by the control layout.
+ */
+static bool tab5ReadTouchLandscape(int *x, int *y)
 {
 	esp_lcd_touch_handle_t tp = spi_lcd_touch();
-	struct { int x; int y; } point;
 	uint16_t touch_x[1];
 	uint16_t touch_y[1];
 	uint16_t strength[1];
 	uint8_t count = 0;
+
+	if (!tp) {
+		return false;
+	}
+	esp_lcd_touch_read_data(tp);
+	if (!esp_lcd_touch_get_coordinates(tp, touch_x, touch_y, strength, &count, 1) || count == 0) {
+		return false;
+	}
+	*x = BSP_LCD_V_RES - touch_y[0] - 1;
+	*y = touch_x[0];
+	return true;
+}
+
+bool gamepadTouchDoom(int *x, int *y)
+{
+	int lx, ly;
+
+	if (!tab5ReadTouchLandscape(&lx, &ly)) {
+		return false;
+	}
+	/* The 960x720 image is centred: 160 px on each side, 3 px per Doom pixel. */
+	lx = (lx - (BSP_LCD_V_RES - 960) / 2) / 3;
+	ly = ly / 3;
+	if (lx < 0 || lx >= 320 || ly < 0 || ly >= 240) {
+		return false;
+	}
+	*x = lx;
+	*y = ly;
+	return true;
+}
+
+int gamepadKeyboardMask(void)
+{
+	return tab5ReadKeyboardMask();
+}
+
+static int tab5ReadTouchMask(void)
+{
+	struct { int x; int y; } point;
 	int w;
 	int h;
 	int mask = 0;
 
-	if (!tp) {
+	if (!tab5ReadTouchLandscape(&point.x, &point.y)) {
 		return 0;
 	}
-	esp_lcd_touch_read_data(tp);
-	if (!esp_lcd_touch_get_coordinates(tp, touch_x, touch_y, strength, &count, 1) || count == 0) {
-		return 0;
-	}
-	point.x = touch_x[0];
-	point.y = touch_y[0];
-
-	/*
-	 * The image is rotated 90 degrees by the PPA while touch stays in
-	 * panel-native portrait coordinates. Convert touch back to the equivalent
-	 * 1280x720 landscape coordinates used by the control layout.
-	 */
-	int raw_x = point.x;
-	point.x = BSP_LCD_V_RES - point.y - 1;
-	point.y = raw_x;
 	w = BSP_LCD_V_RES;
 	h = BSP_LCD_H_RES;
 
