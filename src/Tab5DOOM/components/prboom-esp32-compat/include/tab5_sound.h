@@ -5,4 +5,8 @@
  * (which sets up the I2C bus and the I/O expanders) and before the engine. */
 void tab5_sound_hw_init(void);
 
+/* Speaker level one step up (+1) or down (-1), 0 (muted, the boot level) to 10. Returns the
+ * message to show. */
+const char *tab5_sound_volume_step(int step);
+
 #endif

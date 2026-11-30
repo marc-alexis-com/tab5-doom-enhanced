@@ -57,7 +57,8 @@
 #define MAX_CHANNELS    32                   /* snd_channels goes up to 32 (m_misc.c) */
 #define SFX_HEADER      8                    /* format, rate, sample count */
 #define SFX_PADDING     16                   /* DMX pads both ends of the samples */
-#define SPEAKER_VOLUME  70                   /* codec volume, 0..100; the game's sliders do the rest */
+#define VOLUME_STEPS    10                   /* speaker level: 0 (muted) .. 10 */
+#define VOLUME_PER_STEP 10                   /* codec volume per step, 0..100; the game's sliders do the rest */
 
 static const char *TAG = "doom_sound";
 
@@ -82,6 +83,9 @@ static uint32_t sfx_lump_len[NUMSFX];
 static SemaphoreHandle_t snd_lock;
 static bsp_codec_config_t *codec;
 static bool hw_ready;       /* codec and task up */
+/* Speaker level, 0..VOLUME_STEPS, from the - and + keys. 0 at every boot: the board may be
+ * switched on where sound is not welcome. At 0 the codec is muted and gets only zeros. */
+static volatile int speaker_level;
 static bool sound_ready;    /* engine side initialised */
 static bool music_ready;
 static bool music_playing;
@@ -204,9 +208,9 @@ static void sound_task(void *arg)
         mix_pass();
         meter_pass();
         xSemaphoreGive(snd_lock);
-#ifdef TAB5_SOUND_MUTE
-        memset(out_buf, 0, sizeof(out_buf));
-#endif
+        if (speaker_level == 0) {
+            memset(out_buf, 0, sizeof(out_buf));
+        }
 
         /* Blocks until the I2S driver has room: this is what paces the task. */
         esp_err_t err = codec->i2s_write(out_buf, sizeof(out_buf), &written, portMAX_DELAY);
@@ -355,14 +359,14 @@ void tab5_sound_hw_init(void)
         ESP_LOGE(TAG, "no codec, sound disabled");
         return;
     }
-#ifdef TAB5_SOUND_MUTE
     codec->set_volume(0);
     if (codec->set_mute) {
         codec->set_mute(true);
     }
+#ifdef TAB5_SOUND_MUTE
     ESP_LOGW(TAG, "muted build: sound is mixed and metered, the speaker only gets silence");
 #else
-    codec->set_volume(SPEAKER_VOLUME);
+    ESP_LOGI(TAG, "speaker muted at boot: + and - set the volume");
 #endif
 
     if (xTaskCreatePinnedToCore(sound_task, "doom_sound", 12288, NULL, 6, NULL, 1) != pdPASS) {
@@ -499,4 +503,38 @@ void I_SetMusicVolume(int volume)
     xSemaphoreTake(snd_lock, portMAX_DELAY);
     opl_synth_player.setvolume(volume);
     xSemaphoreGive(snd_lock);
+}
+
+const char *tab5_sound_volume_step(int step)
+{
+    static char msg[32];
+
+#ifdef TAB5_SOUND_MUTE
+    (void)step;
+    return "SOUND DISABLED IN THIS BUILD";
+#else
+    if (!hw_ready) {
+        return "NO SOUND";
+    }
+    int level = speaker_level + step;
+    if (level < 0) level = 0;
+    if (level > VOLUME_STEPS) level = VOLUME_STEPS;
+    if (level != speaker_level) {
+        if (level == 0) {
+            speaker_level = 0;      /* zeros first, then the codec */
+            codec->set_volume(0);
+            if (codec->set_mute) codec->set_mute(true);
+        } else {
+            codec->set_volume(level * VOLUME_PER_STEP);
+            if (speaker_level == 0 && codec->set_mute) codec->set_mute(false);
+            speaker_level = level;
+        }
+        ESP_LOGI(TAG, "speaker level %d/%d", level, VOLUME_STEPS);
+    }
+    if (level == 0) {
+        return "SOUND MUTED";
+    }
+    snprintf(msg, sizeof(msg), "VOLUME %d/%d", level, VOLUME_STEPS);
+    return msg;
+#endif
 }

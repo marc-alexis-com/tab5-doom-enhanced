@@ -25,6 +25,8 @@ enum {
 	TAB5_BTN_GYRO        = 1 << 12,     /* G: gyro aiming on/off */
 	TAB5_BTN_SENS_DOWN   = 1 << 13,     /* [ */
 	TAB5_BTN_SENS_UP     = 1 << 14,     /* ] */
+	TAB5_BTN_VOL_DOWN    = 1 << 15,     /* - */
+	TAB5_BTN_VOL_UP      = 1 << 16,     /* + (the = key) */
 };
 
 /* Keys held on the Tab5 Keyboard and the USB pad, as TAB5_BTN_* bits. Same task as gamepadPoll() only. */
